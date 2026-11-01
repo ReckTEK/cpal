@@ -19,10 +19,11 @@ pub use self::device::{
     reason = "re-exported for public API via platform module"
 )]
 pub use self::stream::Stream;
-use crate::{Error, ErrorKind, traits::HostTrait};
+use crate::{DeviceChangeCallback, DeviceWatcher, Error, ErrorKind, traits::HostTrait};
 
 mod device;
 mod stream;
+mod watcher;
 
 /// The WASAPI host, the default windows host type.
 ///
@@ -57,6 +58,10 @@ impl HostTrait for Host {
 
     fn default_output_device(&self) -> Option<Self::Device> {
         default_output_device()
+    }
+
+    fn watch_devices(&self, callback: DeviceChangeCallback) -> Result<DeviceWatcher, Error> {
+        watcher::watch_devices(callback)
     }
 }
 

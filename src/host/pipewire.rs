@@ -6,7 +6,7 @@ use std::sync::{
 use device::{Class, Device, Devices, init_devices};
 use stream::PwInitGuard;
 
-use crate::{Error, ErrorKind, traits::HostTrait};
+use crate::{DeviceChangeCallback, DeviceWatcher, Error, ErrorKind, traits::HostTrait};
 
 mod device;
 #[cfg(all(target_os = "linux", feature = "realtime"))]
@@ -80,5 +80,23 @@ impl HostTrait for Host {
             .iter()
             .find(|device| matches!(device.class(), Class::DefaultOutput))
             .cloned()
+    }
+
+    /// Devices are found by looking at the PipeWire graph again every two seconds. The default
+    /// devices are listed by fixed names that follow the session manager's choice, so a change of
+    /// default is not visible here and is never reported.
+    fn watch_devices(&self, callback: DeviceChangeCallback) -> Result<DeviceWatcher, Error> {
+        // Keeps PipeWire initialized between looks, so it is not torn down and set up each time.
+        let keep_initialized = PwInitGuard::new();
+        crate::poll_device_changes(
+            "pipewire",
+            crate::DEVICE_POLL_INTERVAL,
+            move || {
+                let _ = &keep_initialized;
+                let host = Host::new().ok()?;
+                crate::snapshot_host(&host)
+            },
+            callback,
+        )
     }
 }

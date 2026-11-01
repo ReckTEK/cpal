@@ -340,6 +340,167 @@ impl std::str::FromStr for DeviceId {
     }
 }
 
+/// A change in the set of audio devices, reported by [`HostTrait::watch_devices`].
+///
+/// A host may report one physical change as more than one event (for example `Added` when an
+/// endpoint appears and again when it becomes active), so receivers should treat events as a
+/// hint to look at [`HostTrait::devices`] again rather than as an exact log.
+///
+/// [`HostTrait::watch_devices`]: crate::traits::HostTrait::watch_devices
+/// [`HostTrait::devices`]: crate::traits::HostTrait::devices
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DeviceChange {
+    /// A device appeared or became usable.
+    Added(DeviceId),
+    /// A device disappeared or became unusable.
+    Removed(DeviceId),
+    /// The system default output device changed.
+    DefaultOutputChanged,
+    /// The system default input device changed.
+    DefaultInputChanged,
+    /// Something about the devices changed and the host cannot say what.
+    Unknown,
+}
+
+/// Keeps a device watcher registered with [`HostTrait::watch_devices`] alive.
+///
+/// Dropping it unregisters the callback and stops any thread the host started for it. Do not drop
+/// it from inside the callback it was created for: some hosts wait for an in-progress callback
+/// to finish before returning from the drop.
+///
+/// [`HostTrait::watch_devices`]: crate::traits::HostTrait::watch_devices
+pub struct DeviceWatcher {
+    _guard: Box<dyn std::any::Any + Send>,
+}
+
+impl DeviceWatcher {
+    /// Wraps a value whose `Drop` stops the watcher. For host implementations.
+    pub fn new(guard: Box<dyn std::any::Any + Send>) -> Self {
+        Self { _guard: guard }
+    }
+}
+
+impl std::fmt::Debug for DeviceWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceWatcher")
+    }
+}
+
+/// The callback type taken by [`HostTrait::watch_devices`].
+///
+/// [`HostTrait::watch_devices`]: crate::traits::HostTrait::watch_devices
+pub type DeviceChangeCallback = Box<dyn FnMut(DeviceChange) + Send>;
+
+/// Polls a host's device list on a thread and reports differences, for hosts with no change
+/// notification of their own. The thread stops when the returned watcher is dropped.
+///
+/// `snapshot` returns the ids of the current devices and the ids of the current default output
+/// and default input devices.
+#[allow(dead_code)]
+pub(crate) fn poll_device_changes<S>(
+    name: &str,
+    interval: std::time::Duration,
+    mut snapshot: S,
+    mut callback: DeviceChangeCallback,
+) -> Result<DeviceWatcher, Error>
+where
+    S: FnMut() -> Option<DeviceSnapshot> + Send + 'static,
+{
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+
+    struct PollGuard {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for PollGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() {
+                thread.thread().unpark();
+                if thread.thread().id() != std::thread::current().id() {
+                    let _ = thread.join();
+                }
+            }
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let thread = std::thread::Builder::new()
+        .name(format!("cpal_{name}_watch"))
+        .spawn(move || {
+            let mut previous = snapshot();
+            while !stop_thread.load(Ordering::Acquire) {
+                std::thread::park_timeout(interval);
+                if stop_thread.load(Ordering::Acquire) {
+                    break;
+                }
+                let current = snapshot();
+                if let (Some(old), Some(new)) = (&previous, &current) {
+                    for id in new.devices.iter().filter(|id| !old.devices.contains(id)) {
+                        callback(DeviceChange::Added(id.clone()));
+                    }
+                    for id in old.devices.iter().filter(|id| !new.devices.contains(id)) {
+                        callback(DeviceChange::Removed(id.clone()));
+                    }
+                    if old.default_output != new.default_output {
+                        callback(DeviceChange::DefaultOutputChanged);
+                    }
+                    if old.default_input != new.default_input {
+                        callback(DeviceChange::DefaultInputChanged);
+                    }
+                }
+                if current.is_some() {
+                    previous = current;
+                }
+            }
+        })
+        .map_err(|e| {
+            Error::with_message(
+                ErrorKind::ResourceExhausted,
+                format!("Failed to create the {name} device watcher thread: {e}"),
+            )
+        })?;
+
+    Ok(DeviceWatcher::new(Box::new(PollGuard {
+        stop,
+        thread: Some(thread),
+    })))
+}
+
+/// How often a polling device watcher looks at its host.
+#[allow(dead_code)]
+pub(crate) const DEVICE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a polling watcher compares between two looks at a host.
+#[allow(dead_code)]
+pub(crate) struct DeviceSnapshot {
+    /// Ids of every device the host lists.
+    pub devices: Vec<DeviceId>,
+    /// Id of the default output device, if any.
+    pub default_output: Option<DeviceId>,
+    /// Id of the default input device, if any.
+    pub default_input: Option<DeviceId>,
+}
+
+/// Builds a [`DeviceSnapshot`] from a host by its public trait methods.
+#[allow(dead_code)]
+pub(crate) fn snapshot_host<H: traits::HostTrait>(host: &H) -> Option<DeviceSnapshot> {
+    use traits::DeviceTrait;
+    let devices = host
+        .devices()
+        .ok()?
+        .filter_map(|d| d.id().ok())
+        .collect::<Vec<_>>();
+    let default_output = host.default_output_device().and_then(|d| d.id().ok());
+    let default_input = host.default_input_device().and_then(|d| d.id().ok());
+    Some(DeviceSnapshot {
+        devices,
+        default_output,
+        default_input,
+    })
+}
+
 /// The buffer size requests the callback size for audio streams.
 ///
 /// This controls the approximate size of the audio buffer passed to your callback.

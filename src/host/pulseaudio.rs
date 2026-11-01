@@ -15,9 +15,10 @@ mod stream;
 pub use stream::Stream;
 
 use crate::{
-    BufferSize, CallbackInfo, Data, DeviceDescription, DeviceDescriptionBuilder, DeviceDirection,
-    DeviceId, Error, ErrorKind, FrameCount, HostId, SampleFormat, SampleRate, StreamConfig,
-    SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
+    BufferSize, CallbackInfo, Data, DeviceChangeCallback, DeviceDescription,
+    DeviceDescriptionBuilder, DeviceDirection, DeviceId, DeviceWatcher, Error, ErrorKind,
+    FrameCount, HostId, SampleFormat, SampleRate, StreamConfig, SupportedBufferSize,
+    SupportedStreamConfig, SupportedStreamConfigRange,
     error::ResultExt,
     traits::{DeviceTrait, HostTrait},
 };
@@ -207,6 +208,20 @@ impl HostTrait for Host {
             client: self.client.clone(),
             info: sink_info,
         })
+    }
+
+    /// The device list and the default sink and source are polled; the server's own event
+    /// subscription is not used.
+    fn watch_devices(&self, callback: DeviceChangeCallback) -> Result<DeviceWatcher, Error> {
+        let host = Host {
+            client: self.client.clone(),
+        };
+        crate::poll_device_changes(
+            "pulseaudio",
+            crate::DEVICE_POLL_INTERVAL,
+            move || crate::snapshot_host(&host),
+            callback,
+        )
     }
 }
 

@@ -12,10 +12,10 @@ use std::{
 };
 
 use crate::{
-    BufferSize, CallbackInfo, ChannelCount, Data, DeviceDescription, DeviceId, DuplexCallbackInfo,
-    DuplexStreamConfig, Error, ErrorKind, InputDevices, OutputDevices, SAMPLE_RATE_48K,
-    SAMPLE_RATE_CD, SampleFormat, SampleRate, SizedSample, StreamConfig, StreamInstant,
-    SupportedStreamConfig, SupportedStreamConfigRange,
+    BufferSize, CallbackInfo, ChannelCount, Data, DeviceChange, DeviceDescription, DeviceId,
+    DeviceWatcher, DuplexCallbackInfo, DuplexStreamConfig, Error, ErrorKind, InputDevices,
+    OutputDevices, SAMPLE_RATE_48K, SAMPLE_RATE_CD, SampleFormat, SampleRate, SizedSample,
+    StreamConfig, StreamInstant, SupportedStreamConfig, SupportedStreamConfigRange,
 };
 
 /// A [`Host`] provides access to the available audio devices on the system.
@@ -119,6 +119,37 @@ pub trait HostTrait {
     /// Propagates errors from [`devices`](Self::devices).
     fn output_devices(&self) -> Result<OutputDevices<Self::Devices>, Error> {
         Ok(self.devices()?.filter(DeviceTrait::supports_output))
+    }
+
+    /// Reports devices appearing, disappearing and default-device changes to `callback` until
+    /// the returned [`DeviceWatcher`] is dropped.
+    ///
+    /// The callback runs on a thread owned by the host or by the operating system, never on an
+    /// audio thread. It must return quickly and must not drop the watcher. A host that has no
+    /// way to learn about changes returns [`ErrorKind::UnsupportedOperation`].
+    ///
+    /// How changes are found depends on the host: WASAPI and CoreAudio use the operating
+    /// system's notifications; ALSA, PulseAudio and PipeWire compare the device list every two
+    /// seconds, so they report a change late and cannot see a default-device change that does not
+    /// alter the ids they list.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorKind::UnsupportedOperation`] if the host cannot report device changes.
+    /// - [`ErrorKind::HostUnavailable`] if the host has become unreachable.
+    /// - [`ErrorKind::ResourceExhausted`] if a watcher thread could not be started.
+    ///
+    /// [`ErrorKind::UnsupportedOperation`]: crate::ErrorKind::UnsupportedOperation
+    /// [`ErrorKind::HostUnavailable`]: crate::ErrorKind::HostUnavailable
+    /// [`ErrorKind::ResourceExhausted`]: crate::ErrorKind::ResourceExhausted
+    fn watch_devices(
+        &self,
+        _callback: Box<dyn FnMut(DeviceChange) + Send>,
+    ) -> Result<DeviceWatcher, Error> {
+        Err(Error::with_message(
+            ErrorKind::UnsupportedOperation,
+            "this host cannot report device changes",
+        ))
     }
 }
 

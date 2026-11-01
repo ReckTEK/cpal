@@ -691,9 +691,26 @@ impl Device {
                 None
             };
 
+            // IAudioClient3 can run a software-stack stream at any period from the engine's
+            // shortest to its longest, but only at the mix format's own sample rate.
+            let engine_range = match format.buffer_size {
+                SupportedBufferSize::Unknown => engine_periods(client, default_waveformatex_ptr.0)
+                    .map(|p| SupportedBufferSize::Range {
+                        min: p.min,
+                        max: p.max,
+                    }),
+                _ => None,
+            };
+
             let mut supported_formats = Vec::new();
             for sample_rate in sample_rates {
                 let buffer_size = match format.buffer_size {
+                    // Software stack at the mix rate: the engine's true period range.
+                    SupportedBufferSize::Unknown
+                        if sample_rate == format.sample_rate && engine_range.is_some() =>
+                    {
+                        engine_range.unwrap_or_default()
+                    }
                     // Software stacks: substitute the device period expressed in frames
                     // at this sample rate.
                     SupportedBufferSize::Unknown => device_period_hns
@@ -789,7 +806,12 @@ impl Device {
 
             if config.buffer_size == SupportedBufferSize::Unknown {
                 let mut default_period_hns: i64 = 0;
-                if client
+                if let Some(periods) = engine_periods(client, format_ptr.0) {
+                    config.buffer_size = SupportedBufferSize::Range {
+                        min: periods.min,
+                        max: periods.max,
+                    };
+                } else if client
                     .GetDevicePeriod(Some(&mut default_period_hns), None)
                     .is_ok()
                     && default_period_hns > 0
@@ -852,20 +874,23 @@ impl Device {
             com::com_initialized();
 
             // Obtaining a `IAudioClient`.
-            let audio_client = self
+            let mut audio_client = self
                 .build_audioclient(activation_timeout)
                 .context("Failed to build audio client")?;
 
             // No further range validation: IAudioClient::Initialize accepts any positive duration
             // in shared mode. The callback period is always GetDevicePeriod() regardless of what
-            // is requested here; the value only affects ring-buffer latency.
+            // is requested here; the value only affects ring-buffer latency, unless the stream
+            // starts through IAudioClient3 below, which sets the period itself.
             let buffer_duration = buffer_size_to_duration(&config.buffer_size, config.sample_rate);
 
             let mut stream_flags = DEFAULT_FLAGS;
+            let is_loopback = self.data_flow() == Audio::eRender;
 
-            if self.data_flow() == Audio::eRender {
+            if is_loopback {
                 stream_flags |= Audio::AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
+            let mut low_latency_period = None;
 
             // Computing the format and initializing the device.
             let waveformatex = {
@@ -878,17 +903,40 @@ impl Device {
                     })?;
                 let share_mode = Audio::AUDCLNT_SHAREMODE_SHARED;
 
-                // Finally, initializing the audio client
-                audio_client
-                    .Initialize(
-                        share_mode,
+                // A fixed buffer size asks for a real period: IAudioClient3 can give it, at the
+                // mix format's rate, where the classic path always runs at the engine's default
+                // period. Loopback is left on the classic path.
+                if let (BufferSize::Fixed(frames), false) = (config.buffer_size, is_loopback) {
+                    match initialize_low_latency(
+                        &audio_client,
                         stream_flags,
-                        buffer_duration,
-                        0,
+                        frames,
                         &format_attempt.Format,
-                        None,
-                    )
-                    .context("Failed to initialize audio client")?;
+                    ) {
+                        LowLatency::Initialized(period) => low_latency_period = Some(period),
+                        LowLatency::Failed => {
+                            // A refused client is not safe to initialize again.
+                            audio_client = self
+                                .build_audioclient(activation_timeout)
+                                .context("Failed to build audio client")?;
+                        }
+                        LowLatency::NotApplicable => {}
+                    }
+                }
+
+                // Finally, initializing the audio client
+                if low_latency_period.is_none() {
+                    audio_client
+                        .Initialize(
+                            share_mode,
+                            stream_flags,
+                            buffer_duration,
+                            0,
+                            &format_attempt.Format,
+                            None,
+                        )
+                        .context("Failed to initialize audio client")?;
+                }
 
                 format_attempt.Format
             };
@@ -898,8 +946,9 @@ impl Device {
                 .GetBufferSize()
                 .context("Failed to get buffer size")?;
 
-            let period_frames =
-                shared_mode_period_frames(&audio_client, config.sample_rate, max_frames_in_buffer);
+            let period_frames = low_latency_period.unwrap_or_else(|| {
+                shared_mode_period_frames(&audio_client, config.sample_rate, max_frames_in_buffer)
+            });
 
             // Creating the event that will be signalled whenever we need to submit some samples.
             let event =
@@ -961,14 +1010,16 @@ impl Device {
             com::com_initialized();
 
             // Obtaining a `IAudioClient`.
-            let audio_client = self
+            let mut audio_client = self
                 .build_audioclient(activation_timeout)
                 .context("Failed to build audio client")?;
 
             // No further range validation: IAudioClient::Initialize accepts any positive duration
             // in shared mode. The callback period is always GetDevicePeriod() regardless of what
-            // is requested here; the value only affects ring-buffer latency.
+            // is requested here; the value only affects ring-buffer latency, unless the stream
+            // starts through IAudioClient3 below, which sets the period itself.
             let buffer_duration = buffer_size_to_duration(&config.buffer_size, config.sample_rate);
+            let mut low_latency_period = None;
 
             // Computing the format and initializing the device.
             let waveformatex = {
@@ -981,19 +1032,42 @@ impl Device {
                     })?;
                 let share_mode = Audio::AUDCLNT_SHAREMODE_SHARED;
 
-                // Finally, initializing the audio client
-                audio_client
-                    .Initialize(
-                        share_mode,
-                        DEFAULT_FLAGS
-                            | Audio::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
-                            | Audio::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                        buffer_duration,
-                        0,
+                // A fixed buffer size asks for a real period: IAudioClient3 can give it, at the
+                // mix format's rate and without the auto-convert flags, which it rejects. The
+                // classic path below always runs at the engine's default period.
+                if let BufferSize::Fixed(frames) = config.buffer_size {
+                    match initialize_low_latency(
+                        &audio_client,
+                        DEFAULT_FLAGS,
+                        frames,
                         &format_attempt.Format,
-                        None,
-                    )
-                    .context("Failed to initialize audio client")?;
+                    ) {
+                        LowLatency::Initialized(period) => low_latency_period = Some(period),
+                        LowLatency::Failed => {
+                            // A refused client is not safe to initialize again.
+                            audio_client = self
+                                .build_audioclient(activation_timeout)
+                                .context("Failed to build audio client")?;
+                        }
+                        LowLatency::NotApplicable => {}
+                    }
+                }
+
+                // Finally, initializing the audio client
+                if low_latency_period.is_none() {
+                    audio_client
+                        .Initialize(
+                            share_mode,
+                            DEFAULT_FLAGS
+                                | Audio::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                                | Audio::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                            buffer_duration,
+                            0,
+                            &format_attempt.Format,
+                            None,
+                        )
+                        .context("Failed to initialize audio client")?;
+                }
 
                 format_attempt.Format
             };
@@ -1012,8 +1086,9 @@ impl Device {
                 .GetBufferSize()
                 .context("Failed to get buffer size")?;
 
-            let period_frames =
-                shared_mode_period_frames(&audio_client, config.sample_rate, max_frames_in_buffer);
+            let period_frames = low_latency_period.unwrap_or_else(|| {
+                shared_mode_period_frames(&audio_client, config.sample_rate, max_frames_in_buffer)
+            });
 
             // Building a `IAudioRenderClient` that will be used to fill the samples buffer.
             let render_client = audio_client
@@ -1178,7 +1253,7 @@ pub(super) fn current_default_endpoint(flow: Audio::EDataFlow) -> Option<Audio::
     }
 }
 
-fn get_enumerator() -> Result<&'static Enumerator, windows::core::Error> {
+pub(super) fn get_enumerator() -> Result<&'static Enumerator, windows::core::Error> {
     ENUMERATOR
         .get_or_init(|| {
             // COM initialization is thread local, but we only need to have COM initialized in the
@@ -1262,7 +1337,7 @@ unsafe fn get_property_string(
 }
 
 /// Send/Sync wrapper around `IMMDeviceEnumerator`.
-struct Enumerator(Audio::IMMDeviceEnumerator);
+pub(super) struct Enumerator(pub(super) Audio::IMMDeviceEnumerator);
 
 unsafe impl Send for Enumerator {}
 unsafe impl Sync for Enumerator {}
@@ -1433,6 +1508,139 @@ fn config_to_waveformatextensible(
     Some(waveformatextensible)
 }
 
+/// The periods the shared-mode engine can run a stream at, as `IAudioClient3` reports them for
+/// the mix format. All values are in frames at the mix format's sample rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EnginePeriods {
+    /// Every usable period is a multiple of this.
+    fundamental: FrameCount,
+    /// The shortest usable period.
+    min: FrameCount,
+    /// The longest usable period.
+    max: FrameCount,
+}
+
+/// Asks the shared-mode engine which periods it can run at for `mix_format`, which must be the
+/// format `GetMixFormat` returned: the call fails for any other sample rate.
+///
+/// Returns `None` when the client has no `IAudioClient3` (before Windows 10) or the engine
+/// reports nothing usable, in which case only the classic path is available.
+///
+/// # Safety
+///
+/// `mix_format` must point to a valid `WAVEFORMATEX`.
+unsafe fn engine_periods(
+    client: &Audio::IAudioClient,
+    mix_format: *const Audio::WAVEFORMATEX,
+) -> Option<EnginePeriods> {
+    let client3 = client.cast::<Audio::IAudioClient3>().ok()?;
+    let (mut default, mut fundamental, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+    // SAFETY: the caller guarantees `mix_format`, and the four outputs are live locals.
+    unsafe {
+        client3.GetSharedModeEnginePeriod(
+            mix_format,
+            &mut default,
+            &mut fundamental,
+            &mut min,
+            &mut max,
+        )
+    }
+    .ok()?;
+    (fundamental > 0 && min > 0 && min <= max).then_some(EnginePeriods {
+        fundamental,
+        min,
+        max,
+    })
+}
+
+/// The period closest to `requested` that the engine allows: a multiple of the fundamental
+/// period, within `min..=max`.
+fn nearest_engine_period(requested: FrameCount, periods: &EnginePeriods) -> FrameCount {
+    let step = periods.fundamental.max(1);
+    let multiples = requested.saturating_add(step / 2) / step;
+    multiples
+        .max(1)
+        .saturating_mul(step)
+        .clamp(periods.min, periods.max)
+}
+
+/// The period the engine is running at right now, which can be shorter than the one this stream
+/// asked for when another client asked for less.
+///
+/// # Safety
+///
+/// `client` must be an initialized shared-mode client.
+unsafe fn current_engine_period(client: &Audio::IAudioClient3) -> Option<FrameCount> {
+    let mut format: *mut Audio::WAVEFORMATEX = ptr::null_mut();
+    let mut period = 0u32;
+    // SAFETY: both outputs are live locals; the format the call allocates is freed below.
+    unsafe { client.GetCurrentSharedModeEnginePeriod(&mut format, &mut period) }.ok()?;
+    if !format.is_null() {
+        drop(WaveFormatExPtr(format));
+    }
+    (period > 0).then_some(period)
+}
+
+/// How an attempt to start a stream through `IAudioClient3` ended.
+enum LowLatency {
+    /// Not attempted: the format is not the mix format's rate, the request is longer than the
+    /// engine's longest period, or the engine has no `IAudioClient3`. The client is untouched.
+    NotApplicable,
+    /// Attempted and refused. The client must be replaced before the classic path is tried.
+    Failed,
+    /// The stream is initialized and runs at this period, in frames.
+    Initialized(FrameCount),
+}
+
+/// Initializes `client` through `IAudioClient3::InitializeSharedAudioStream` at the engine period
+/// nearest to `requested`, when the stream can use it: the sample rate is the mix format's and
+/// the request is not longer than the engine's longest period.
+///
+/// `flags` must not contain `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` or
+/// `AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`: this call rejects both (0x88890021), and the
+/// engine cannot convert rates here, so a stream at another rate takes the classic path.
+///
+/// # Safety
+///
+/// `client` must be an activated, not yet initialized client.
+unsafe fn initialize_low_latency(
+    client: &Audio::IAudioClient,
+    flags: u32,
+    requested: FrameCount,
+    format: &Audio::WAVEFORMATEX,
+) -> LowLatency {
+    // SAFETY: GetMixFormat returns a CoTaskMem allocation that the wrapper frees.
+    let Ok(mix) = unsafe { client.GetMixFormat() }.map(WaveFormatExPtr) else {
+        return LowLatency::NotApplicable;
+    };
+    // SAFETY: the pointer is the live allocation held by `mix`.
+    if unsafe { (*mix.0).nSamplesPerSec } != format.nSamplesPerSec {
+        return LowLatency::NotApplicable;
+    }
+    // SAFETY: `mix.0` is the mix format.
+    let Some(periods) = (unsafe { engine_periods(client, mix.0) }) else {
+        return LowLatency::NotApplicable;
+    };
+    // A request longer than the engine's longest period gains nothing here: the classic path
+    // runs at the engine's default period and honours the larger buffer.
+    if requested > periods.max {
+        return LowLatency::NotApplicable;
+    }
+    let Ok(client3) = client.cast::<Audio::IAudioClient3>() else {
+        return LowLatency::NotApplicable;
+    };
+    let period = nearest_engine_period(requested, &periods);
+    // SAFETY: `format` is a valid format and no session GUID is passed.
+    match unsafe { client3.InitializeSharedAudioStream(flags, period, format, None) } {
+        // SAFETY: the client is now initialized.
+        Ok(()) => LowLatency::Initialized(
+            unsafe { current_engine_period(&client3) }
+                .map_or(period, |current| current.min(period)),
+        ),
+        Err(_) => LowLatency::Failed,
+    }
+}
+
 /// Get the default device period in frames for a shared-mode stream.
 fn shared_mode_period_frames(
     audio_client: &Audio::IAudioClient,
@@ -1463,4 +1671,37 @@ fn buffer_size_to_duration(buffer_size: &BufferSize, sample_rate: SampleRate) ->
 
 fn buffer_duration_to_frames(buffer_duration: i64, sample_rate: SampleRate) -> FrameCount {
     ((buffer_duration * sample_rate as i64 * 100 + 500_000_000) / 1_000_000_000) as FrameCount
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PERIODS: EnginePeriods = EnginePeriods {
+        fundamental: 32,
+        min: 128,
+        max: 480,
+    };
+
+    #[test]
+    fn nearest_engine_period_uses_multiples_within_range() {
+        assert_eq!(nearest_engine_period(128, &PERIODS), 128);
+        assert_eq!(nearest_engine_period(64, &PERIODS), 128);
+        assert_eq!(nearest_engine_period(1, &PERIODS), 128);
+        assert_eq!(nearest_engine_period(240, &PERIODS), 256);
+        assert_eq!(nearest_engine_period(250, &PERIODS), 256);
+        assert_eq!(nearest_engine_period(480, &PERIODS), 480);
+        assert_eq!(nearest_engine_period(100_000, &PERIODS), 480);
+    }
+
+    #[test]
+    fn nearest_engine_period_with_a_single_period() {
+        let only = EnginePeriods {
+            fundamental: 480,
+            min: 480,
+            max: 480,
+        };
+        assert_eq!(nearest_engine_period(128, &only), 480);
+        assert_eq!(nearest_engine_period(480, &only), 480);
+    }
 }

@@ -10,7 +10,7 @@ use std::{
 
 pub use self::{device::Device, enumerate::Devices, stream::Stream};
 use crate::{
-    DeviceDirection, DeviceId, Error, ErrorKind,
+    DeviceChangeCallback, DeviceDirection, DeviceId, DeviceWatcher, Error, ErrorKind,
     traits::{DeviceTrait, HostTrait},
 };
 
@@ -80,6 +80,17 @@ impl HostTrait for Host {
 
     fn default_output_device(&self) -> Option<Self::Device> {
         Some(self.default_device())
+    }
+
+    /// ALSA has no change notification without udev, so the device list is polled.
+    fn watch_devices(&self, callback: DeviceChangeCallback) -> Result<DeviceWatcher, Error> {
+        let host = self.clone();
+        crate::poll_device_changes(
+            "alsa",
+            crate::DEVICE_POLL_INTERVAL,
+            move || crate::snapshot_host(&host),
+            callback,
+        )
     }
 }
 

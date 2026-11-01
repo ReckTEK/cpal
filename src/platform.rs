@@ -620,6 +620,20 @@ macro_rules! impl_platform_host {
                     )*
                 }
             }
+
+            fn watch_devices(
+                &self,
+                callback: Box<dyn FnMut(crate::DeviceChange) + Send>,
+            ) -> Result<crate::DeviceWatcher, crate::Error> {
+                match self.0 {
+                    $(
+                        $(#[cfg($feat)])?
+                        HostInner::$HostVariant(ref h) => {
+                            crate::traits::HostTrait::watch_devices(h, callback)
+                        }
+                    )*
+                }
+            }
         }
 
         impl crate::traits::StreamTrait for Stream {

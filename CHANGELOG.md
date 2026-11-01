@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### ReckTEK
+
+Patches carried in the ReckTEK fork (`recktek/main`), used by Resound.
+
+- **WASAPI**: Real low-latency shared mode. When the stream asks for `BufferSize::Fixed(n)`, runs at the mix format's sample rate and the client supports `IAudioClient3`, the stream starts with `InitializeSharedAudioStream` (event driven, no auto-convert flags) at the engine period nearest to `n` (a multiple of the fundamental period within the engine's minimum and maximum). `Stream::buffer_size()` returns the period the engine really runs at. A request longer than the engine's longest period, another sample rate, or a refused initialization takes the previous path with a fresh client.
+- **WASAPI**: `supported_output_configs`, `supported_input_configs` and the default configs report the engine's true period range (for example 128 to 480 frames) at the mix format's sample rate, from `IAudioClient3::GetSharedModeEnginePeriod`. `BufferSize::Default` still means the driver's default period.
+- Hot-plug events: `HostTrait::watch_devices(callback)` returns a `DeviceWatcher` (dropping it stops the watch) and reports `DeviceChange::{Added, Removed, DefaultOutputChanged, DefaultInputChanged, Unknown}`. The default implementation returns `ErrorKind::UnsupportedOperation`. **WASAPI** uses `IMMNotificationClient`; **CoreAudio** uses property listeners on the device list and the default devices; **ALSA**, **PulseAudio** and **PipeWire** compare the device list every two seconds on a watcher thread (PipeWire and ALSA cannot see a change of default). Other hosts, including the web, keep the default.
+
 ### Added
 
 - `StreamTrait::stop` ends a stream gracefully, draining buffered audio before halting (blocking up to a caller-supplied timeout). Dropping a stream still halts immediately without draining.

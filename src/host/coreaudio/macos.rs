@@ -20,7 +20,8 @@ use property_listener::AudioObjectPropertyListener;
 pub use self::enumerate::{Devices, default_input_device, default_output_device};
 use super::{OSStatus, asbd_from_config, check_os_status, host_time_to_stream_instant};
 use crate::{
-    Error, ErrorKind, FrameCount, ResultExt, SampleRate, StreamInstant,
+    DeviceChangeCallback, DeviceWatcher, Error, ErrorKind, FrameCount, ResultExt, SampleRate,
+    StreamInstant,
     host::{
         coreaudio::macos::loopback::LoopbackDevice, emit_error, frames_to_duration, latch::Latch,
         wait_for_drain,
@@ -34,6 +35,7 @@ mod format;
 mod loopback;
 mod property;
 mod property_listener;
+mod watcher;
 pub use device::Device;
 
 /// CoreAudio host, the default host on macOS.
@@ -65,6 +67,10 @@ impl HostTrait for Host {
 
     fn default_output_device(&self) -> Option<Self::Device> {
         default_output_device()
+    }
+
+    fn watch_devices(&self, callback: DeviceChangeCallback) -> Result<DeviceWatcher, Error> {
+        watcher::watch_devices(callback)
     }
 }
 
