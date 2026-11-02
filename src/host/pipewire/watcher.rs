@@ -14,7 +14,11 @@ use std::{
 };
 
 use pipewire::{
-    self as pw, context::ContextRc, core::PW_ID_CORE, main_loop::MainLoopRc, metadata::Metadata,
+    self as pw,
+    context::ContextRc,
+    core::PW_ID_CORE,
+    main_loop::MainLoopRc,
+    metadata::{Metadata, MetadataListener},
     types::ObjectType,
 };
 
@@ -28,6 +32,53 @@ use crate::{
 
 /// How long to wait before trying a server that is not there.
 const RETRY: Duration = Duration::from_secs(1);
+/// How often the default devices are read afresh.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+/// The default devices as last told. The first value of each is what was already there.
+#[derive(Default)]
+struct DefaultValues {
+    sink: RefCell<Option<String>>,
+    source: RefCell<Option<String>>,
+}
+
+/// Binds the default metadata, in place of any binding before, and reports what differs from what is known.
+fn bind_default(
+    registry: &pw::registry::RegistryRc,
+    global: &pw::registry::GlobalObject<pw::properties::PropertiesBox>,
+    values: &Rc<DefaultValues>,
+    callback: &Rc<RefCell<DeviceChangeCallback>>,
+    slot: &Rc<RefCell<Option<(Metadata, MetadataListener)>>>,
+) {
+    let Ok(metadata) = registry.bind::<Metadata, _>(global) else {
+        return;
+    };
+    let values = values.clone();
+    let callback = callback.clone();
+    let listener = metadata
+        .add_listener_local()
+        .property(move |_subject, key, _kind, value| {
+            let (last, change) = match key {
+                Some(default::SINK) => (&values.sink, DeviceChange::DefaultOutputChanged),
+                Some(default::SOURCE) => (&values.source, DeviceChange::DefaultInputChanged),
+                _ => return 0,
+            };
+            // A value that goes away is a binding's first word on nothing, not a change of device.
+            let Some(value) = value else {
+                return 0;
+            };
+            let mut last = last.borrow_mut();
+            let changed = last.as_deref().is_some_and(|old| old != value);
+            *last = Some(value.to_owned());
+            drop(last);
+            if changed {
+                (*callback.borrow_mut())(change);
+            }
+            0
+        })
+        .register();
+    *slot.borrow_mut() = Some((metadata, listener));
+}
 
 /// Ends the watcher's thread.
 struct WatcherThread {
@@ -163,6 +214,8 @@ fn run_connection(
 
     // The bound metadata and its listener have to outlive the callback that made them.
     let default_metadata = Rc::new(RefCell::new(None));
+    let default_global = Rc::new(RefCell::new(None));
+    let default_values = Rc::new(DefaultValues::default());
     let _registry_listener = registry
         .add_listener_local()
         .global({
@@ -172,6 +225,8 @@ fn run_connection(
             let callback = callback.clone();
             let registry = registry.clone();
             let default_metadata = default_metadata.clone();
+            let default_global = default_global.clone();
+            let values = default_values.clone();
             move |global| match global.type_ {
                 ObjectType::Node => {
                     let Some(props) = global.props else {
@@ -201,35 +256,9 @@ fn run_connection(
                     if !is_default {
                         return;
                     }
-                    let Ok(metadata) = registry.bind::<Metadata, _>(global) else {
-                        return;
-                    };
-                    let callback = callback.clone();
-                    // The first value of each is what was already there. It can come after the
-                    // list has settled, since the bind is answered later, so values are compared.
-                    let sink: RefCell<Option<String>> = RefCell::new(None);
-                    let source: RefCell<Option<String>> = RefCell::new(None);
-                    let listener = metadata
-                        .add_listener_local()
-                        .property(move |_subject, key, _kind, value| {
-                            let (last, change) = match key {
-                                Some(default::SINK) => (&sink, DeviceChange::DefaultOutputChanged),
-                                Some(default::SOURCE) => {
-                                    (&source, DeviceChange::DefaultInputChanged)
-                                }
-                                _ => return 0,
-                            };
-                            let value = value.unwrap_or("");
-                            let mut last = last.borrow_mut();
-                            let changed = last.as_deref().is_some_and(|old| old != value);
-                            *last = Some(value.to_owned());
-                            if changed {
-                                (*callback.borrow_mut())(change);
-                            }
-                            0
-                        })
-                        .register();
-                    *default_metadata.borrow_mut() = Some((metadata, listener));
+                    let owned = global.to_owned();
+                    bind_default(&registry, &owned, &values, &callback, &default_metadata);
+                    *default_global.borrow_mut() = Some(owned);
                 }
                 _ => {}
             }
@@ -244,6 +273,25 @@ fn run_connection(
             }
         })
         .register();
+
+    // A listener can stop hearing changes to the metadata while the server is very busy (seen on PipeWire 1.0: its updates never come, for good), while a new binding is always
+    // told what is there. So the binding is made again now and then, and only a value that differs counts as a change.
+    let _look_again = {
+        let registry = registry.clone();
+        let callback = callback.clone();
+        let values = default_values.clone();
+        let default_metadata = default_metadata.clone();
+        let default_global = default_global.clone();
+        let timer = mainloop.loop_().add_timer(move |_| {
+            if let Some(global) = default_global.borrow().as_ref() {
+                bind_default(&registry, global, &values, &callback, &default_metadata);
+            }
+        });
+        let _ = timer
+            .update_timer(Some(LOOK_AGAIN), Some(LOOK_AGAIN))
+            .into_result();
+        timer
+    };
 
     if !stop_flag.load(Ordering::Acquire) {
         mainloop.run();
