@@ -170,6 +170,14 @@ impl Device {
         if matches!(self.class, Class::Node) {
             properties.insert(*pw::keys::TARGET_OBJECT, self.object_serial.to_string());
         }
+        // Left to it, the session manager moves a stream on the default to a new default in one step, heard as a click. The stream's owner is told of the change
+        // and moves the sound itself, with a fade.
+        if matches!(self.class, Class::DefaultOutput | Class::DefaultSink)
+            && matches!(direction, DeviceDirection::Output)
+        {
+            properties.insert("node.dont-move", "true");
+            properties.insert("node.dont-reconnect", "true");
+        }
 
         // Group input and output nodes so PipeWire schedules them in the same quantum,
         // preventing phase drift between simultaneous input/output streams.
