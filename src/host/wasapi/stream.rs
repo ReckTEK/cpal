@@ -4,7 +4,7 @@ use std::{
     ptr, slice,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread::{self, JoinHandle},
@@ -16,6 +16,7 @@ use windows::Win32::{
     Media::Audio,
     System::{Performance, SystemServices, Threading},
 };
+use windows::core::Interface;
 
 use crate::{
     CallbackInfo, Data, Error, ErrorKind, FrameCount, ResultExt, SampleFormat, SampleRate,
@@ -202,8 +203,11 @@ pub struct Stream {
     // method can be notified.
     pending_scheduled_event: Foundation::HANDLE,
 
-    // Callback size in frames.
-    period_frames: FrameCount,
+    // Callback size in frames, read again after each start.
+    period_frames: Arc<AtomicU32>,
+
+    // The system moves this stream when the default device changes.
+    follows_default: bool,
 
     // QueryPerformanceFrequency result, cached at construction (constant for the system lifetime).
     qpc_frequency: u64,
@@ -315,6 +319,13 @@ pub struct StreamInner {
     pub sample_format: SampleFormat,
     // Hardware pipeline latency.
     pub stream_latency: Duration,
+    // Runs through `IAudioClient3`: the render loop writes one period per event, not the whole
+    // free buffer, so the latency is the period and not the buffer.
+    pub low_latency: bool,
+    // Exclusive mode: each event wants exactly one whole buffer, and padding means nothing.
+    pub exclusive: bool,
+    // What `Stream::buffer_size` reports.
+    pub live_period: Arc<AtomicU32>,
     // Raised by `stop()` and `pause()` so the audio loop skips the user callback.
     pub skip_callback: Arc<AtomicBool>,
     // Updated each output callback: latency + current buffer fill in microseconds.
@@ -337,7 +348,8 @@ impl Stream {
         .expect("cpal: could not create input stream event");
         let (tx, rx) = channel();
 
-        let period_frames = stream_inner.period_frames;
+        let period_frames = stream_inner.live_period.clone();
+        let follows_default = default_device_monitor.is_some();
         let skip_callback = stream_inner.skip_callback.clone();
         let fill_usec = stream_inner.fill_usec.clone();
         let mut qpc_frequency: i64 = 0;
@@ -389,6 +401,7 @@ impl Stream {
             commands: tx,
             pending_scheduled_event,
             period_frames,
+            follows_default,
             qpc_frequency: qpc_frequency as u64,
             _default_device_monitor: default_device_monitor,
             latch,
@@ -413,7 +426,8 @@ impl Stream {
         .expect("cpal: could not create output stream event");
         let (tx, rx) = channel();
 
-        let period_frames = stream_inner.period_frames;
+        let period_frames = stream_inner.live_period.clone();
+        let follows_default = default_device_monitor.is_some();
         let skip_callback = stream_inner.skip_callback.clone();
         let fill_usec = stream_inner.fill_usec.clone();
         let mut qpc_frequency: i64 = 0;
@@ -465,6 +479,7 @@ impl Stream {
             commands: tx,
             pending_scheduled_event,
             period_frames,
+            follows_default,
             qpc_frequency: qpc_frequency as u64,
             _default_device_monitor: default_device_monitor,
             latch,
@@ -510,6 +525,14 @@ impl Drop for Stream {
                 let _ = handle.join();
             }
         }
+    }
+}
+
+impl Stream {
+    /// True when the system moves this stream by itself when the default device changes. A stream
+    /// on a named device, a low-latency one and an exclusive one stay where they are.
+    pub fn follows_default(&self) -> bool {
+        self.follows_default
     }
 }
 
@@ -569,7 +592,7 @@ impl StreamTrait for Stream {
     }
 
     fn buffer_size(&self) -> Result<FrameCount, Error> {
-        Ok(self.period_frames)
+        Ok(self.period_frames.load(Ordering::Acquire))
     }
 }
 
@@ -607,6 +630,7 @@ fn process_commands(run_context: &mut RunContext) -> Result<bool, Error> {
                             .audio_client
                             .Start()
                             .context("Failed to start audio client")?;
+                        refresh_period(&mut run_context.stream);
                         run_context.stream.playback_state = PlaybackState::Playing;
                     }
                 }
@@ -758,6 +782,7 @@ fn run_output(
         }
     };
     let mut frames_written: u64 = 0;
+    let mut pace = RenderPace::default();
 
     loop {
         match process_commands_and_await_signal(&mut run_ctxt, error_callback) {
@@ -775,6 +800,7 @@ fn run_output(
             data_callback,
             clock_frequency,
             &mut frames_written,
+            &mut pace,
         ) {
             emit_error(error_callback, err);
             break;
@@ -791,6 +817,7 @@ fn run_output(
                     emit_error(error_callback, err);
                     break;
                 }
+                refresh_period(&mut run_ctxt.stream);
                 run_ctxt.stream.playback_state = PlaybackState::Playing;
             }
         }
@@ -972,14 +999,24 @@ fn process_output(
     data_callback: &mut dyn FnMut(&mut Data, &CallbackInfo),
     clock_frequency: u64,
     frames_written: &mut u64,
+    pace: &mut RenderPace,
 ) -> Result<(), Error> {
-    // The number of frames available for writing.
-    let frames_available = match get_available_frames(stream)? {
-        0 => return Ok(()), // TODO: Can this happen?
-        n => n,
+    // The number of frames available for writing. In exclusive mode the event means the whole
+    // buffer is due, and the padding has no meaning.
+    let frames_free = if stream.exclusive {
+        stream.max_frames_in_buffer
+    } else {
+        get_available_frames(stream)?
     };
-
-    let padding = stream.max_frames_in_buffer - frames_available;
+    if frames_free == 0 {
+        return Ok(());
+    }
+    let padding = stream.max_frames_in_buffer - frames_free;
+    let frames_available = if stream.low_latency && !stream.exclusive {
+        frames_free.min(stream.period_frames.max(1))
+    } else {
+        frames_free
+    };
     let fill_usec = (padding as u64)
         .saturating_mul(1_000_000)
         .saturating_div(stream.config.sample_rate as u64)
@@ -994,6 +1031,7 @@ fn process_output(
 
     if stream.skip_callback.load(Ordering::Relaxed) {
         // Skip the period instead of queuing silence a future resume would replay.
+        pace.last_write = None;
         return Ok(());
     }
 
@@ -1011,14 +1049,20 @@ fn process_output(
         let mut data = Data::from_parts(data, len, stream.sample_format);
         let sample_rate = stream.config.sample_rate;
         let timestamp = output_timestamp(stream, sample_rate, clock_frequency, *frames_written)?;
-        // WASAPI exposes no render-side xrun signal.
-        data_callback(
-            &mut data,
-            &CallbackInfo {
-                timestamp,
-                xrun: false,
-            },
-        );
+        // WASAPI has no render-side xrun signal, so it is worked out from the time since the last
+        // write and what that write left queued.
+        let xrun = stream.playback_state == PlaybackState::Playing
+            && pace.last_write.is_some_and(|(at, queued)| {
+                render_underran(
+                    stream.exclusive,
+                    padding,
+                    queued,
+                    timestamp.callback.saturating_duration_since(at),
+                    sample_rate,
+                )
+            });
+        data_callback(&mut data, &CallbackInfo { timestamp, xrun });
+        pace.last_write = Some((timestamp.callback, padding + frames_available));
 
         if stream.sample_format == SampleFormat::I24 {
             // WASAPI stores i24 in the upper bits
@@ -1038,6 +1082,47 @@ fn process_output(
     }
 
     Ok(())
+}
+
+/// When the render loop last wrote, and how many frames were then queued.
+#[derive(Default)]
+struct RenderPace {
+    last_write: Option<(StreamInstant, FrameCount)>,
+}
+
+/// True when the device must have run out between two writes: the buffer is empty now, and more
+/// time has passed than the frames queued at the last write could fill. An empty buffer alone is
+/// normal on a low-latency stream, which holds one period and is woken as it is taken. Exclusive
+/// mode has no padding to read, so there the wake must be a whole buffer late.
+pub fn render_underran(
+    exclusive: bool,
+    padding: FrameCount,
+    queued: FrameCount,
+    elapsed: Duration,
+    sample_rate: SampleRate,
+) -> bool {
+    let queued_time = Duration::from_secs_f64(f64::from(queued) / f64::from(sample_rate.max(1)));
+    if exclusive {
+        return elapsed > queued_time * 2;
+    }
+    padding == 0 && elapsed > queued_time + queued_time / 2
+}
+
+/// A low-latency stream's period can be shorter than the one it asked for when another client asked
+/// for less. It is read after each start, a snapshot: Windows tells nothing about later changes.
+fn refresh_period(stream: &mut StreamInner) {
+    if !stream.low_latency || stream.exclusive {
+        return;
+    }
+    if let Ok(client) = stream.audio_client.cast::<Audio::IAudioClient3>() {
+        // SAFETY: the client is initialized and started.
+        if let Some(current) = unsafe { super::device::current_engine_period(&client) } {
+            stream.period_frames = stream.period_frames.min(current);
+            stream
+                .live_period
+                .store(stream.period_frames, Ordering::Release);
+        }
+    }
 }
 
 /// Reads the stream's `IAudioClock` in a single `GetPosition` call, returning the callback

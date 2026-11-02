@@ -2,14 +2,14 @@
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Mutex,
+    sync::{Mutex, mpsc},
+    thread,
 };
 
-use windows::Win32::{Foundation::PROPERTYKEY, Media::Audio};
+use windows::Win32::{Foundation::PROPERTYKEY, Media::Audio, System::Com};
 
-use super::device::get_enumerator;
 use crate::{
-    DeviceChange, DeviceChangeCallback, DeviceId, DeviceWatcher, Error, HostId, host::com,
+    DeviceChange, DeviceChangeCallback, DeviceId, DeviceWatcher, Error, ErrorKind, HostId,
 };
 
 /// Delivers endpoint notifications to the caller's callback.
@@ -19,6 +19,7 @@ use crate::{
 #[windows::core::implement(Audio::IMMNotificationClient)]
 struct DeviceChangeNotifier {
     callback: Mutex<DeviceChangeCallback>,
+    enumerator: Audio::IMMDeviceEnumerator,
 }
 
 fn emit(callback: &Mutex<DeviceChangeCallback>, change: DeviceChange) {
@@ -45,7 +46,8 @@ impl Audio::IMMNotificationClient_Impl for DeviceChangeNotifier_Impl {
         let change = match device_id(pwstrdeviceid) {
             Some(id) if dwnewstate == Audio::DEVICE_STATE_ACTIVE => DeviceChange::Added(id),
             // Disabled, unplugged and not-present endpoints still exist in Windows' records but
-            // cannot be opened, which is a removal to the caller.
+            // cannot be opened, which is a removal to the caller. This can name an endpoint that
+            // was never active: these are hints, and the caller keeps its own list.
             Some(id) => DeviceChange::Removed(id),
             None => DeviceChange::Unknown,
         };
@@ -54,8 +56,15 @@ impl Audio::IMMNotificationClient_Impl for DeviceChangeNotifier_Impl {
     }
 
     fn OnDeviceAdded(&self, pwstrdeviceid: &windows::core::PCWSTR) -> windows::core::Result<()> {
-        let change = device_id(pwstrdeviceid).map_or(DeviceChange::Unknown, DeviceChange::Added);
-        emit(&self.callback, change);
+        // A new endpoint is often not usable yet. Its state change reports it when it is.
+        // SAFETY: Windows passes a valid id for the call, and the enumerator lives as long as this
+        // object.
+        let active = unsafe { self.enumerator.GetDevice(*pwstrdeviceid) }
+            .and_then(|device| unsafe { device.GetState() })
+            .is_ok_and(|state| state == Audio::DEVICE_STATE_ACTIVE);
+        if active && let Some(id) = device_id(pwstrdeviceid) {
+            emit(&self.callback, DeviceChange::Added(id));
+        }
         Ok(())
     }
 
@@ -91,41 +100,80 @@ impl Audio::IMMNotificationClient_Impl for DeviceChangeNotifier_Impl {
     }
 }
 
-/// Keeps the notification client registered; dropping it unregisters.
-struct Registration {
-    enumerator: Audio::IMMDeviceEnumerator,
-    client: Audio::IMMNotificationClient,
+/// Stops the watcher's thread, which unregisters. Must not be dropped from its own callback.
+struct WatcherThread {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
-// SAFETY: the enumerator and the client are free-threaded COM objects, and the registration is
-// only used to unregister, which Windows allows from any thread.
-unsafe impl Send for Registration {}
-
-impl Drop for Registration {
+impl Drop for WatcherThread {
     fn drop(&mut self) {
-        // Drop can run on any thread, and unregistering is a COM call.
-        com::com_initialized();
-        // SAFETY: the client was registered by `watch_devices`. This waits for a notification
-        // that is already running, so the watcher must not be dropped from its own callback.
-        let _ = unsafe {
-            self.enumerator
-                .UnregisterEndpointNotificationCallback(&self.client)
-        };
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
-/// Registers `callback` for endpoint notifications.
+/// Registers `callback` for endpoint notifications, on a thread that owns its own multithreaded
+/// apartment for as long as the watcher lives. Nothing here depends on whichever thread called
+/// first staying alive: a host's pool thread can end without taking the registration's objects
+/// with it.
 pub(super) fn watch_devices(callback: DeviceChangeCallback) -> Result<DeviceWatcher, Error> {
-    com::com_initialized();
-    let enumerator = get_enumerator().map_err(Error::from)?.0.clone();
-    let client: Audio::IMMNotificationClient = DeviceChangeNotifier {
-        callback: Mutex::new(callback),
-    }
-    .into();
-    // SAFETY: `client` is a live COM object that outlives the registration (the guard owns it).
-    unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }.map_err(Error::from)?;
-    Ok(DeviceWatcher::new(Box::new(Registration {
-        enumerator,
-        client,
-    })))
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), Error>>();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let thread = thread::Builder::new()
+        .name("cpal_wasapi_watch".to_owned())
+        .spawn(move || {
+            // SAFETY: paired with `CoUninitialize` below, on this thread.
+            let init = unsafe { Com::CoInitializeEx(None, Com::COINIT_MULTITHREADED) };
+            let registered = (|| -> Result<_, Error> {
+                init.ok().map_err(Error::from)?;
+                // SAFETY: a well-known in-process class.
+                let enumerator: Audio::IMMDeviceEnumerator = unsafe {
+                    Com::CoCreateInstance(&Audio::MMDeviceEnumerator, None, Com::CLSCTX_ALL)
+                }
+                .map_err(Error::from)?;
+                let client: Audio::IMMNotificationClient = DeviceChangeNotifier {
+                    callback: Mutex::new(callback),
+                    enumerator: enumerator.clone(),
+                }
+                .into();
+                // SAFETY: `client` is a live COM object, kept until it is unregistered below.
+                unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }
+                    .map_err(Error::from)?;
+                Ok((enumerator, client))
+            })();
+            match registered {
+                Ok((enumerator, client)) => {
+                    let _ = ready_tx.send(Ok(()));
+                    // Ends when the guard drops its sender.
+                    let _ = stop_rx.recv();
+                    // SAFETY: registered above; this waits for a notification already running.
+                    let _ = unsafe { enumerator.UnregisterEndpointNotificationCallback(&client) };
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                }
+            }
+            if init.is_ok() {
+                // SAFETY: pairs with the successful `CoInitializeEx` above; the COM objects were
+                // dropped at the end of the match.
+                unsafe { Com::CoUninitialize() };
+            }
+        })
+        .map_err(|e| {
+            Error::with_message(
+                ErrorKind::ResourceExhausted,
+                format!("Failed to create the WASAPI device watcher thread: {e}"),
+            )
+        })?;
+    let guard = WatcherThread {
+        stop: Some(stop_tx),
+        thread: Some(thread),
+    };
+    ready_rx.recv().map_err(|_| {
+        Error::with_message(ErrorKind::BackendError, "The device watcher thread ended")
+    })??;
+    Ok(DeviceWatcher::new(Box::new(guard)))
 }

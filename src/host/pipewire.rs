@@ -13,6 +13,7 @@ mod device;
 mod rt_promote;
 mod stream;
 mod utils;
+mod watcher;
 
 /// The PipeWire host, providing access to PipeWire audio devices.
 ///
@@ -82,21 +83,10 @@ impl HostTrait for Host {
             .cloned()
     }
 
-    /// Devices are found by looking at the PipeWire graph again every two seconds. The default
-    /// devices are listed by fixed names that follow the session manager's choice, so a change of
-    /// default is not visible here and is never reported.
+    /// One connection to the graph with listeners on the registry and on the default-device
+    /// metadata. When the server goes away the watcher keeps trying, and reports
+    /// [`DeviceChange::Unknown`](crate::DeviceChange::Unknown) when it is back.
     fn watch_devices(&self, callback: DeviceChangeCallback) -> Result<DeviceWatcher, Error> {
-        // Keeps PipeWire initialized between looks, so it is not torn down and set up each time.
-        let keep_initialized = PwInitGuard::new();
-        crate::poll_device_changes(
-            "pipewire",
-            crate::DEVICE_POLL_INTERVAL,
-            move || {
-                let _ = &keep_initialized;
-                let host = Host::new().ok()?;
-                crate::snapshot_host(&host)
-            },
-            callback,
-        )
+        watcher::watch_devices(callback)
     }
 }

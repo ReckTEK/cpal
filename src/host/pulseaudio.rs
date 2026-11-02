@@ -210,16 +210,26 @@ impl HostTrait for Host {
         })
     }
 
-    /// The device list and the default sink and source are polled; the server's own event
-    /// subscription is not used.
+    /// The device list and the default sink and source are polled, because this pure-Rust client
+    /// has no way to subscribe to the server's events. A look that fails drops the connection, and
+    /// the next makes a new one, so a restarted server is found again.
     fn watch_devices(&self, callback: DeviceChangeCallback) -> Result<DeviceWatcher, Error> {
-        let host = Host {
+        let mut host = Some(Host {
             client: self.client.clone(),
-        };
+        });
         crate::poll_device_changes(
             "pulseaudio",
             crate::DEVICE_POLL_INTERVAL,
-            move || crate::snapshot_host(&host),
+            move || {
+                if host.is_none() {
+                    host = Host::new().ok();
+                }
+                let snapshot = host.as_ref().and_then(crate::snapshot_host);
+                if snapshot.is_none() {
+                    host = None;
+                }
+                snapshot
+            },
             callback,
         )
     }

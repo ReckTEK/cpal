@@ -12,13 +12,13 @@ use windows::Win32::Media::Audio;
 )]
 pub use self::device::{
     Device, Devices, SupportedInputConfigs, SupportedOutputConfigs, default_input_device,
-    default_output_device,
+    default_output_device, negotiate_exclusive_format,
 };
 #[expect(
     unused_imports,
     reason = "re-exported for public API via platform module"
 )]
-pub use self::stream::Stream;
+pub use self::stream::{Stream, render_underran};
 use crate::{DeviceChangeCallback, DeviceWatcher, Error, ErrorKind, traits::HostTrait};
 
 mod device;

@@ -395,8 +395,9 @@ pub type DeviceChangeCallback = Box<dyn FnMut(DeviceChange) + Send>;
 /// notification of their own. The thread stops when the returned watcher is dropped.
 ///
 /// `snapshot` returns the ids of the current devices and the ids of the current default output
-/// and default input devices.
-#[allow(dead_code)]
+/// and default input devices, or `None` when the host cannot be asked right now. An empty list is a
+/// real answer. Each move from a failed look to a good one reports [`DeviceChange::Unknown`].
+#[cfg(polling_watcher)]
 pub(crate) fn poll_device_changes<S>(
     name: &str,
     interval: std::time::Duration,
@@ -430,12 +431,19 @@ where
         .name(format!("cpal_{name}_watch"))
         .spawn(move || {
             let mut previous = snapshot();
+            let mut previous_failed = previous.is_none();
             while !stop_thread.load(Ordering::Acquire) {
                 std::thread::park_timeout(interval);
                 if stop_thread.load(Ordering::Acquire) {
                     break;
                 }
                 let current = snapshot();
+                // A failed look followed by a good one: everything may have changed in between,
+                // even if the two lists match. A restarted server looks exactly like this.
+                if previous_failed && current.is_some() {
+                    callback(DeviceChange::Unknown);
+                }
+                previous_failed = current.is_none();
                 if let (Some(old), Some(new)) = (&previous, &current) {
                     for id in new.devices.iter().filter(|id| !old.devices.contains(id)) {
                         callback(DeviceChange::Added(id.clone()));
@@ -469,11 +477,11 @@ where
 }
 
 /// How often a polling device watcher looks at its host.
-#[allow(dead_code)]
+#[cfg(polling_watcher)]
 pub(crate) const DEVICE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What a polling watcher compares between two looks at a host.
-#[allow(dead_code)]
+#[cfg(polling_watcher)]
 pub(crate) struct DeviceSnapshot {
     /// Ids of every device the host lists.
     pub devices: Vec<DeviceId>,
@@ -484,7 +492,7 @@ pub(crate) struct DeviceSnapshot {
 }
 
 /// Builds a [`DeviceSnapshot`] from a host by its public trait methods.
-#[allow(dead_code)]
+#[cfg(polling_watcher)]
 pub(crate) fn snapshot_host<H: traits::HostTrait>(host: &H) -> Option<DeviceSnapshot> {
     use traits::DeviceTrait;
     let devices = host

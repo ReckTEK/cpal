@@ -228,7 +228,7 @@ pub(crate) use error_emit::try_emit_error;
     target_os = "freebsd",
     target_os = "netbsd",
     target_vendor = "apple",
-    all(target_os = "windows", any(feature = "asio", feature = "jack")),
+    all(target_os = "windows", feature = "jack"),
     all(
         target_arch = "wasm32",
         target_os = "unknown",
@@ -288,7 +288,6 @@ pub(crate) fn secs_to_nanos(secs: f64) -> u64 {
 ///
 /// [`StreamTrait::stop`]: crate::traits::StreamTrait::stop
 #[cfg(any(
-    all(windows, feature = "asio"),
     target_vendor = "apple",
     all(
         any(

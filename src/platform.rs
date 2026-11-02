@@ -32,6 +32,19 @@ pub use crate::host::jack::Host as JackHost;
 #[cfg_attr(docsrs, doc(cfg(feature = "pipewire")))]
 pub use crate::host::pipewire::Host as PipeWireHost;
 
+/// Exclusive mode's format walk and how a render underrun is told, as plain functions.
+#[cfg(windows)]
+pub mod wasapi {
+    pub use crate::host::wasapi::{negotiate_exclusive_format, render_underran};
+}
+
+/// The ASIO driver binding and session, for drivers that are not in the registry: tests give it a
+/// driver object of their own.
+#[cfg(all(windows, feature = "asio"))]
+pub mod asio {
+    pub use crate::host::asio::{driver, session};
+}
+
 #[cfg(feature = "custom")]
 pub use crate::host::custom::{Device as CustomDevice, Host as CustomHost, Stream as CustomStream};
 

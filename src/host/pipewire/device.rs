@@ -1120,7 +1120,8 @@ pub fn init_devices(connect_automatically: Arc<AtomicBool>) -> Option<Vec<Device
     let _ = cancel_tx.send(());
 
     // If PipeWire connected but discovered no real audio nodes, it cannot route any streams. Treat
-    // this as unavailable so the caller can fall back to PulseAudio or ALSA.
+    // this as unavailable so the caller can fall back to PulseAudio or ALSA. The watcher has its
+    // own connection, so an empty graph still reports the last device leaving.
     if discovered.borrow().is_empty() {
         return None;
     }

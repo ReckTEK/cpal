@@ -7,7 +7,7 @@ use std::{
     ptr, slice,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, AtomicU64},
+        atomic::{AtomicBool, AtomicU32, AtomicU64},
     },
     time::Duration,
 };
@@ -131,7 +131,12 @@ impl DeviceTrait for Device {
     {
         let stream_inner = self.build_input_stream_raw_inner(config, sample_format, timeout)?;
         let error_callback: ErrorCallbackArc = Arc::new(Mutex::new(error_callback));
-        let monitor = self.default_device_monitor()?;
+        // A low-latency stream sits on the endpoint itself and does not move with the default.
+        let monitor = if stream_inner.low_latency {
+            None
+        } else {
+            self.default_device_monitor()?
+        };
         let stream = Stream::new_input(stream_inner, data_callback, error_callback, monitor)?;
         stream.signal_ready();
         Ok(stream)
@@ -154,7 +159,12 @@ impl DeviceTrait for Device {
         let data_callback = crate::host::monotonic_output_callback(data_callback);
         let stream_inner = self.build_output_stream_raw_inner(config, sample_format, timeout)?;
         let error_callback: ErrorCallbackArc = Arc::new(Mutex::new(error_callback));
-        let monitor = self.default_device_monitor()?;
+        // A low-latency stream sits on the endpoint itself and does not move with the default.
+        let monitor = if stream_inner.low_latency {
+            None
+        } else {
+            self.default_device_monitor()?
+        };
         let stream = Stream::new_output(stream_inner, data_callback, error_callback, monitor)?;
         stream.signal_ready();
         Ok(stream)
@@ -907,20 +917,11 @@ impl Device {
                 // mix format's rate, where the classic path always runs at the engine's default
                 // period. Loopback is left on the classic path.
                 if let (BufferSize::Fixed(frames), false) = (config.buffer_size, is_loopback) {
-                    match initialize_low_latency(
-                        &audio_client,
-                        stream_flags,
-                        frames,
-                        &format_attempt.Format,
-                    ) {
-                        LowLatency::Initialized(period) => low_latency_period = Some(period),
-                        LowLatency::Failed => {
-                            // A refused client is not safe to initialize again.
-                            audio_client = self
-                                .build_audioclient(activation_timeout)
-                                .context("Failed to build audio client")?;
-                        }
-                        LowLatency::NotApplicable => {}
+                    if let Some((client, period)) =
+                        self.low_latency_client(stream_flags, frames, &format_attempt.Format)
+                    {
+                        audio_client = client;
+                        low_latency_period = Some(period);
                     }
                 }
 
@@ -991,6 +992,9 @@ impl Device {
                 config,
                 sample_format,
                 stream_latency,
+                low_latency: low_latency_period.is_some(),
+                exclusive: false,
+                live_period: Arc::new(AtomicU32::new(period_frames)),
                 skip_callback: Arc::new(AtomicBool::new(false)),
                 fill_usec: Arc::new(AtomicU64::new(0)),
             })
@@ -1036,20 +1040,11 @@ impl Device {
                 // mix format's rate and without the auto-convert flags, which it rejects. The
                 // classic path below always runs at the engine's default period.
                 if let BufferSize::Fixed(frames) = config.buffer_size {
-                    match initialize_low_latency(
-                        &audio_client,
-                        DEFAULT_FLAGS,
-                        frames,
-                        &format_attempt.Format,
-                    ) {
-                        LowLatency::Initialized(period) => low_latency_period = Some(period),
-                        LowLatency::Failed => {
-                            // A refused client is not safe to initialize again.
-                            audio_client = self
-                                .build_audioclient(activation_timeout)
-                                .context("Failed to build audio client")?;
-                        }
-                        LowLatency::NotApplicable => {}
+                    if let Some((client, period)) =
+                        self.low_latency_client(DEFAULT_FLAGS, frames, &format_attempt.Format)
+                    {
+                        audio_client = client;
+                        low_latency_period = Some(period);
                     }
                 }
 
@@ -1122,6 +1117,9 @@ impl Device {
                 config,
                 sample_format,
                 stream_latency,
+                low_latency: low_latency_period.is_some(),
+                exclusive: false,
+                live_period: Arc::new(AtomicU32::new(period_frames)),
                 skip_callback: Arc::new(AtomicBool::new(false)),
                 fill_usec: Arc::new(AtomicU64::new(0)),
             })
@@ -1570,7 +1568,7 @@ fn nearest_engine_period(requested: FrameCount, periods: &EnginePeriods) -> Fram
 /// # Safety
 ///
 /// `client` must be an initialized shared-mode client.
-unsafe fn current_engine_period(client: &Audio::IAudioClient3) -> Option<FrameCount> {
+pub(super) unsafe fn current_engine_period(client: &Audio::IAudioClient3) -> Option<FrameCount> {
     let mut format: *mut Audio::WAVEFORMATEX = ptr::null_mut();
     let mut period = 0u32;
     // SAFETY: both outputs are live locals; the format the call allocates is freed below.
@@ -1579,17 +1577,6 @@ unsafe fn current_engine_period(client: &Audio::IAudioClient3) -> Option<FrameCo
         drop(WaveFormatExPtr(format));
     }
     (period > 0).then_some(period)
-}
-
-/// How an attempt to start a stream through `IAudioClient3` ended.
-enum LowLatency {
-    /// Not attempted: the format is not the mix format's rate, the request is longer than the
-    /// engine's longest period, or the engine has no `IAudioClient3`. The client is untouched.
-    NotApplicable,
-    /// Attempted and refused. The client must be replaced before the classic path is tried.
-    Failed,
-    /// The stream is initialized and runs at this period, in frames.
-    Initialized(FrameCount),
 }
 
 /// Initializes `client` through `IAudioClient3::InitializeSharedAudioStream` at the engine period
@@ -1602,42 +1589,329 @@ enum LowLatency {
 ///
 /// # Safety
 ///
-/// `client` must be an activated, not yet initialized client.
+/// `client` must be an activated, not yet initialized client. After `None` it must not be used:
+/// a refused client is not safe to initialize again.
 unsafe fn initialize_low_latency(
     client: &Audio::IAudioClient,
     flags: u32,
     requested: FrameCount,
     format: &Audio::WAVEFORMATEX,
-) -> LowLatency {
+) -> Option<FrameCount> {
     // SAFETY: GetMixFormat returns a CoTaskMem allocation that the wrapper frees.
-    let Ok(mix) = unsafe { client.GetMixFormat() }.map(WaveFormatExPtr) else {
-        return LowLatency::NotApplicable;
-    };
+    let mix = unsafe { client.GetMixFormat() }.map(WaveFormatExPtr).ok()?;
     // SAFETY: the pointer is the live allocation held by `mix`.
     if unsafe { (*mix.0).nSamplesPerSec } != format.nSamplesPerSec {
-        return LowLatency::NotApplicable;
+        return None;
     }
     // SAFETY: `mix.0` is the mix format.
-    let Some(periods) = (unsafe { engine_periods(client, mix.0) }) else {
-        return LowLatency::NotApplicable;
-    };
+    let periods = unsafe { engine_periods(client, mix.0) }?;
     // A request longer than the engine's longest period gains nothing here: the classic path
     // runs at the engine's default period and honours the larger buffer.
     if requested > periods.max {
-        return LowLatency::NotApplicable;
+        return None;
     }
-    let Ok(client3) = client.cast::<Audio::IAudioClient3>() else {
-        return LowLatency::NotApplicable;
-    };
+    let client3 = client.cast::<Audio::IAudioClient3>().ok()?;
     let period = nearest_engine_period(requested, &periods);
     // SAFETY: `format` is a valid format and no session GUID is passed.
-    match unsafe { client3.InitializeSharedAudioStream(flags, period, format, None) } {
-        // SAFETY: the client is now initialized.
-        Ok(()) => LowLatency::Initialized(
-            unsafe { current_engine_period(&client3) }
-                .map_or(period, |current| current.min(period)),
-        ),
-        Err(_) => LowLatency::Failed,
+    unsafe { client3.InitializeSharedAudioStream(flags, period, format, None) }.ok()?;
+    // SAFETY: the client is now initialized.
+    Some(unsafe { current_engine_period(&client3) }.map_or(period, |current| current.min(period)))
+}
+
+/// A speaker mask for a channel count: the usual layouts, and direct channels for anything else.
+fn speaker_mask(channels: u16) -> u32 {
+    match channels {
+        1 => 0x4,   // front center
+        2 => 0x3,   // front left, right
+        4 => 0x33,  // front and back
+        6 => 0x3F,  // 5.1 with back speakers
+        8 => 0x63F, // 7.1 with side speakers
+        _ => KernelStreaming::KSAUDIO_SPEAKER_DIRECTOUT,
+    }
+}
+
+/// The format of an exclusive stream as the driver is asked for it: always the extensible form.
+fn exclusive_wave_format(
+    rate: SampleRate,
+    channels: u16,
+    format: SampleFormat,
+) -> Option<Audio::WAVEFORMATEXTENSIBLE> {
+    let config = StreamConfig {
+        channels,
+        sample_rate: rate,
+        buffer_size: BufferSize::Default,
+    };
+    let mut wave = config_to_waveformatextensible(config, format, Some(speaker_mask(channels)))?;
+    wave.Format.wFormatTag = KernelStreaming::WAVE_FORMAT_EXTENSIBLE as u16;
+    wave.Format.cbSize = (mem::size_of::<Audio::WAVEFORMATEXTENSIBLE>()
+        - mem::size_of::<Audio::WAVEFORMATEX>()) as u16;
+    Some(wave)
+}
+
+/// Walks the sensible formats for an exclusive stream, asking `is_supported` for each, and returns
+/// the first it accepts: the channels and rate asked for, then the device's own channels, then the
+/// common rates, each at 32-bit float, 32-bit, 24-in-32 and 16-bit integer.
+pub fn negotiate_exclusive_format(
+    want_rate: SampleRate,
+    want_channels: u16,
+    device_channels: u16,
+    mut is_supported: impl FnMut(SampleRate, u16, SampleFormat) -> bool,
+) -> Option<(SampleRate, u16, SampleFormat)> {
+    const RATES: [SampleRate; 6] = [48_000, 44_100, 96_000, 88_200, 192_000, 176_400];
+    const FORMATS: [SampleFormat; 4] = [
+        SampleFormat::F32,
+        SampleFormat::I32,
+        SampleFormat::I24,
+        SampleFormat::I16,
+    ];
+    let mut channels = vec![want_channels];
+    if !channels.contains(&device_channels) {
+        channels.push(device_channels);
+    }
+    let mut rates = vec![want_rate];
+    rates.extend(RATES.iter().copied().filter(|rate| *rate != want_rate));
+    for rate in rates {
+        for &count in &channels {
+            for format in FORMATS {
+                if is_supported(rate, count, format) {
+                    return Some((rate, count, format));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// An `Initialize` failure of an exclusive stream, as an error that says what to do.
+fn exclusive_error(error: windows::core::Error) -> Error {
+    let code = error.code();
+    if code == Audio::AUDCLNT_E_DEVICE_IN_USE {
+        Error::with_message(
+            ErrorKind::DeviceBusy,
+            "another program holds this device, in exclusive mode or playing through the shared engine",
+        )
+    } else if code == Audio::AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
+        Error::with_message(
+            ErrorKind::PermissionDenied,
+            "exclusive control of this device is turned off in its Windows sound settings",
+        )
+    } else {
+        Error::from(error)
+    }
+}
+
+/// The 100 ns duration Windows wants for a buffer of `frames`, rounded the documented way.
+fn aligned_period(frames: FrameCount, rate: SampleRate) -> i64 {
+    (10_000_000.0 * f64::from(frames) / f64::from(rate.max(1)) + 0.5) as i64
+}
+
+impl Device {
+    /// A client on the endpoint itself, running at a low-latency period. The virtual default
+    /// interface moves between devices and cannot convert a rate on this path, so a low-latency
+    /// stream never uses it: it stays on its endpoint and the caller follows the default.
+    fn low_latency_client(
+        &self,
+        flags: u32,
+        frames: FrameCount,
+        format: &Audio::WAVEFORMATEX,
+    ) -> Option<(Audio::IAudioClient, FrameCount)> {
+        let endpoint = self.immdevice()?;
+        // SAFETY: a plain activation of a live endpoint.
+        let client: Audio::IAudioClient =
+            unsafe { endpoint.Activate(Com::CLSCTX_ALL, None) }.ok()?;
+        // SAFETY: the client is activated and not initialized.
+        let period = unsafe { initialize_low_latency(&client, flags, frames, format) }?;
+        Some((client, period))
+    }
+
+    /// Opens the endpoint in exclusive mode: negotiates a format with `IsFormatSupported`, and
+    /// starts event-driven, re-initializing as documented when Windows says the buffer size is not
+    /// aligned. The stream is on the endpoint itself and does not move with the default.
+    fn build_exclusive_inner(
+        &self,
+        config: StreamConfig,
+        is_output: bool,
+    ) -> Result<(StreamInner, SampleRate, u16, SampleFormat), Error> {
+        com::com_initialized();
+        let endpoint = self.immdevice().ok_or_else(|| {
+            Error::with_message(ErrorKind::DeviceNotAvailable, "Default device not found")
+        })?;
+        // SAFETY: a plain activation of a live endpoint.
+        let activate = || -> Result<Audio::IAudioClient, Error> {
+            unsafe { endpoint.Activate(Com::CLSCTX_ALL, None) }.map_err(Error::from)
+        };
+        let mut client = activate()?;
+        // SAFETY: GetMixFormat returns a CoTaskMem allocation that the wrapper frees.
+        let device_channels = unsafe { client.GetMixFormat() }
+            .map(WaveFormatExPtr)
+            .map(|mix| unsafe { (*mix.0).nChannels })
+            .unwrap_or(config.channels);
+        let (rate, channels, format) = negotiate_exclusive_format(
+            config.sample_rate,
+            config.channels,
+            device_channels,
+            |rate, channels, format| {
+                exclusive_wave_format(rate, channels, format).is_some_and(|wave| {
+                    // SAFETY: `wave` is a valid format, live for the call.
+                    unsafe {
+                        is_format_supported(
+                            &client,
+                            &wave.Format,
+                            Audio::AUDCLNT_SHAREMODE_EXCLUSIVE,
+                        )
+                    }
+                    .unwrap_or(false)
+                })
+            },
+        )
+        .ok_or_else(|| {
+            Error::with_message(
+                ErrorKind::UnsupportedConfig,
+                "the device accepts no common format in exclusive mode",
+            )
+        })?;
+        let wave = exclusive_wave_format(rate, channels, format).ok_or_else(|| {
+            Error::with_message(ErrorKind::UnsupportedConfig, "no format for this stream")
+        })?;
+
+        let mut default_period = 0i64;
+        let mut minimum_period = 0i64;
+        // SAFETY: both outputs are live locals.
+        unsafe { client.GetDevicePeriod(Some(&mut default_period), Some(&mut minimum_period)) }
+            .map_err(Error::from)?;
+        let period = match config.buffer_size {
+            BufferSize::Fixed(frames) => aligned_period(frames, rate).max(minimum_period),
+            BufferSize::Default => default_period,
+        };
+        let flags = Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        // SAFETY: the client is activated and `wave` is valid for the call.
+        let first = unsafe {
+            client.Initialize(
+                Audio::AUDCLNT_SHAREMODE_EXCLUSIVE,
+                flags,
+                period,
+                period,
+                &wave.Format,
+                None,
+            )
+        };
+        if let Err(error) = first {
+            if error.code() != Audio::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+                return Err(exclusive_error(error));
+            }
+            // The documented way: the failed client says the size it wants, and a new client asks
+            // for exactly that duration.
+            // SAFETY: GetBufferSize works after this failure, by its documentation.
+            let frames = unsafe { client.GetBufferSize() }.map_err(Error::from)?;
+            let aligned = aligned_period(frames, rate);
+            client = activate()?;
+            // SAFETY: as for the first attempt.
+            unsafe {
+                client.Initialize(
+                    Audio::AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    flags,
+                    aligned,
+                    aligned,
+                    &wave.Format,
+                    None,
+                )
+            }
+            .map_err(exclusive_error)?;
+        }
+
+        // SAFETY: the client is initialized from here on; each call has its documented arguments.
+        unsafe {
+            let max_frames_in_buffer = client.GetBufferSize().map_err(Error::from)?;
+            let event =
+                Threading::CreateEventA(None, false, false, windows::core::PCSTR(ptr::null()))
+                    .map_err(Error::from)?;
+            client.SetEventHandle(event).map_err(Error::from)?;
+            let client_flow = if is_output {
+                AudioClientFlow::Render {
+                    render_client: client
+                        .GetService::<IAudioRenderClient>()
+                        .map_err(Error::from)?,
+                }
+            } else {
+                AudioClientFlow::Capture {
+                    capture_client: client
+                        .GetService::<Audio::IAudioCaptureClient>()
+                        .map_err(Error::from)?,
+                }
+            };
+            let audio_clock = client
+                .GetService::<Audio::IAudioClock>()
+                .map_err(Error::from)?;
+            let stream_latency = Duration::from_nanos(
+                client.GetStreamLatency().map_err(Error::from)?.max(0) as u64 * 100,
+            );
+            let inner = StreamInner {
+                audio_client: client,
+                audio_clock,
+                client_flow,
+                event,
+                playback_state: PlaybackState::default(),
+                max_frames_in_buffer,
+                period_frames: max_frames_in_buffer,
+                bytes_per_frame: wave.Format.nBlockAlign,
+                config: StreamConfig {
+                    channels,
+                    sample_rate: rate,
+                    buffer_size: BufferSize::Fixed(max_frames_in_buffer),
+                },
+                sample_format: format,
+                stream_latency,
+                low_latency: false,
+                exclusive: true,
+                live_period: Arc::new(AtomicU32::new(max_frames_in_buffer)),
+                skip_callback: Arc::new(AtomicBool::new(false)),
+                fill_usec: Arc::new(AtomicU64::new(0)),
+            };
+            Ok((inner, rate, channels, format))
+        }
+    }
+
+    /// Takes the device for this stream alone. The format comes back with the stream: it can differ
+    /// from the request, and the callback's data is in that format.
+    pub fn build_exclusive_output_stream_raw<D, E>(
+        &self,
+        config: StreamConfig,
+        data_callback: D,
+        error_callback: E,
+    ) -> Result<(Stream, StreamConfig, SampleFormat), Error>
+    where
+        D: FnMut(&mut Data, &CallbackInfo) + Send + 'static,
+        E: FnMut(Error) + Send + 'static,
+    {
+        crate::validate_stream_config(&config)?;
+        let (inner, _, _, format) = self.build_exclusive_inner(config, true)?;
+        let opened = inner.config;
+        let error_callback: ErrorCallbackArc = Arc::new(Mutex::new(error_callback));
+        let data_callback = crate::host::monotonic_output_callback(data_callback);
+        let stream = Stream::new_output(inner, data_callback, error_callback, None)?;
+        stream.signal_ready();
+        Ok((stream, opened, format))
+    }
+
+    /// Takes the device's input for this stream alone; see
+    /// [`Device::build_exclusive_output_stream_raw`].
+    pub fn build_exclusive_input_stream_raw<D, E>(
+        &self,
+        config: StreamConfig,
+        data_callback: D,
+        error_callback: E,
+    ) -> Result<(Stream, StreamConfig, SampleFormat), Error>
+    where
+        D: FnMut(&Data, &CallbackInfo) + Send + 'static,
+        E: FnMut(Error) + Send + 'static,
+    {
+        crate::validate_stream_config(&config)?;
+        let (inner, _, _, format) = self.build_exclusive_inner(config, false)?;
+        let opened = inner.config;
+        let error_callback: ErrorCallbackArc = Arc::new(Mutex::new(error_callback));
+        let stream = Stream::new_input(inner, data_callback, error_callback, None)?;
+        stream.signal_ready();
+        Ok((stream, opened, format))
     }
 }
 

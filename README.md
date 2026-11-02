@@ -62,7 +62,7 @@ The `audioworklet` backend additionally requires `-Zbuild-std` with atomics supp
 
 | Feature | Platform | Description |
 | ------- | -------- | ----------- |
-| `asio` | Windows | ASIO backend for low-latency audio, bypassing the Windows audio stack. Requires ASIO drivers and LLVM/Clang. See the [ASIO setup guide](#compiling-for-asio). |
+| `asio` | Windows | ASIO backend for low-latency audio, bypassing the Windows audio stack, x64. The ReckTEK fork binds the driver interface by hand: drivers are found in the registry at run time, and nothing is needed at build time. |
 | `audioworklet` | WebAssembly (`wasm32-unknown-unknown`) | Audio Worklet backend for lower-latency web audio than the default Web Audio API, running audio on a dedicated thread. Requires atomics support (`RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals"`) and `Cross-Origin` headers for `SharedArrayBuffer`. See the `audioworklet` example. |
 | `custom` | All | User-defined backend implementations for audio systems not natively supported by CPAL. See `examples/custom.rs`. |
 | `jack` | Linux, BSD, macOS, Windows | JACK Audio Connection Kit backend for pro-audio routing and inter-application connectivity. Requires `libjack-jackd2-dev` (Debian/Ubuntu) or `jack-devel` (Fedora). |
@@ -82,72 +82,6 @@ CPAL embedded via JNI, `flutter_rust_bridge`, or another harness outside `cargo-
 
 ```rust
 ndk_context::initialize_android_context(vm_ptr, activity_ptr);
-```
-
-## Compiling for ASIO
-
-### Locating the ASIO SDK
-
-The location of ASIO SDK is exposed to CPAL by setting the `CPAL_ASIO_DIR` environment variable.
-
-The build script will try to find the ASIO SDK by following these steps in order:
-
-1. Check if `CPAL_ASIO_DIR` is set and if so use the path to point to the SDK.
-2. Check if the ASIO SDK is already installed in the temporary directory, if so use that and set the path of `CPAL_ASIO_DIR` to the output of `std::env::temp_dir().join("asio_sdk")`.
-3. If the ASIO SDK is not already installed, download it from <https://www.steinberg.net/asiosdk> and install it in the temporary directory. The path of `CPAL_ASIO_DIR` will be set to the output of `std::env::temp_dir().join("asio_sdk")`.
-
-In an ideal situation you don't need to worry about this step.
-
-### Preparing the Build Environment
-
-1. **Install LLVM/Clang**: `bindgen`, the library used to generate bindings to the C++ SDK, requires clang. Download and install LLVM from <http://releases.llvm.org/download.html> under the "Pre-Built Binaries" section.
-
-2. **Set LIBCLANG_PATH**: Add the LLVM `bin` directory to a `LIBCLANG_PATH` environment variable. If you installed LLVM to the default directory, this should work in the command prompt:
-
-   ```bat
-   setx LIBCLANG_PATH "C:\Program Files\LLVM\bin"
-   ```
-
-3. **Install ASIO Drivers** (optional for testing): If you don't have any ASIO devices or drivers available, you can download and install ASIO4ALL from <http://www.asio4all.org/>. Be sure to enable the "offline" feature during installation.
-
-4. **Visual Studio**: The build script assumes Microsoft Visual Studio is installed. It will try to find `vcvarsall.bat` and execute it with the right host and target architecture. If needed, you can manually execute it:
-
-   ```bat
-   "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\VC\Auxiliary\Build\vcvarsall.bat" amd64
-   ```
-
-   For more information see the [vcvarsall.bat documentation](https://docs.microsoft.com/en-us/cpp/build/building-on-the-command-line).
-
-### Using ASIO in Your Application
-
-1. **Enable the feature** in your `Cargo.toml`:
-
-   ```toml
-   cpal = { version = "*", features = ["asio"] }
-   ```
-
-2. **Select the ASIO backend** in your code:
-
-   ```rust
-   let host = cpal::host_from_id(cpal::HostId::Asio)
-       .expect("failed to initialise ASIO host");
-   ```
-
-### Cross-Compilation
-
-When Windows is the host and target OS, the build script supports all cross-compilation targets supported by the MSVC compiler.
-
-It is also possible to compile Windows applications with ASIO support on Linux and macOS using the MinGW-w64 toolchain.
-
-**Requirements:**
-
-- Include the MinGW-w64 include directory in your `CPLUS_INCLUDE_PATH` environment variable
-- Include the LLVM include directory in your `CPLUS_INCLUDE_PATH` environment variable
-
-**Example for macOS** (targeting `x86_64-pc-windows-gnu` with `mingw-w64` installed via brew):
-
-```sh
-export CPLUS_INCLUDE_PATH="$CPLUS_INCLUDE_PATH:/opt/homebrew/Cellar/mingw-w64/11.0.1/toolchain-x86_64/x86_64-w64-mingw32/include"
 ```
 
 ## Compiling for WebAssembly
@@ -211,7 +145,6 @@ Independently of RT scheduling, some systems need the user added to the `audio` 
 If you are unable to build the library:
 
 - Verify you have installed the required development libraries, as documented above
-- **ASIO on Windows:** Verify `CPAL_ASIO_DIR` and `LIBCLANG_PATH` are set and LLVM is installed
 
 ## Duplex Devices
 

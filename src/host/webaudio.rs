@@ -186,6 +186,45 @@ impl HostTrait for Host {
     fn default_output_device(&self) -> Option<Self::Device> {
         default_output_device()
     }
+
+    /// `devicechange` on `navigator.mediaDevices`, which does not say what changed.
+    fn watch_devices(
+        &self,
+        mut callback: crate::DeviceChangeCallback,
+    ) -> Result<crate::DeviceWatcher, Error> {
+        let unsupported = || {
+            Error::with_message(
+                crate::ErrorKind::UnsupportedOperation,
+                "this page has no navigator.mediaDevices",
+            )
+        };
+        let window = web_sys::window().ok_or_else(unsupported)?;
+        let media = window
+            .navigator()
+            .media_devices()
+            .map_err(|_| unsupported())?;
+        let listener = Closure::<dyn FnMut()>::new(move || callback(crate::DeviceChange::Unknown));
+        media.set_ondevicechange(Some(listener.as_ref().unchecked_ref()));
+        Ok(crate::DeviceWatcher::new(Box::new(ChangeListener {
+            media,
+            _listener: listener,
+        })))
+    }
+}
+
+/// Keeps the `devicechange` listener alive; dropping it takes the listener off.
+struct ChangeListener {
+    media: web_sys::MediaDevices,
+    _listener: Closure<dyn FnMut()>,
+}
+
+// SAFETY: this host runs on the browser's one thread, so the value is never really sent anywhere.
+unsafe impl Send for ChangeListener {}
+
+impl Drop for ChangeListener {
+    fn drop(&mut self) {
+        self.media.set_ondevicechange(None);
+    }
 }
 
 impl Devices {

@@ -29,9 +29,12 @@ realtime-dbus = ["realtime", "audio_thread_priority/with_dbus"]
 
 # ASIO backend for Windows
 # Provides low-latency audio I/O by bypassing the Windows audio stack
-# Requires: ASIO drivers and LLVM/Clang for build-time bindings
-# See README for detailed setup instructions
-asio = ["dep:asio-sys", "dep:num-traits"]
+# Requires: an ASIO driver at run time, found in the registry. Nothing at build time.
+asio = [
+  "dep:windows-link",
+  "windows/Win32_System_Registry",
+  "windows/Win32_UI_WindowsAndMessaging",
+]
 
 # Audio Worklet backend for WebAssembly
 # Provides lower-latency web audio processing compared to default Web Audio API
@@ -58,7 +61,7 @@ custom = []
 
 # JACK Audio Connection Kit backend
 # Provides low-latency connections between applications and audio hardware
-# Requires: JACK server and client libraries installed on the system
+# Requires: JACK's client library at run time, found through dlopen. Nothing at build time (see vendor/README.md).
 # Platform: Linux, DragonFly BSD, FreeBSD, NetBSD, macOS, Windows
 # Note: JACK must be installed separately on all platforms
 jack = ["dep:jack"]
@@ -130,16 +133,15 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 audio_thread_priority = { version = "0.36", optional = true, default-features = false }
-asio-sys = { version = "0.5.0", path = "asio-sys", optional = true }
-num-traits = { version = "0.2", optional = true }
-jack = { version = "0.13.5", optional = true }
+windows-link = { version = "0.2", optional = true }
+jack = { path = "vendor/jack", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd"))'.dependencies]
 alsa = "0.12.1"
 alsa-sys = { version = "0.6.1", optional = true }
 libc = "0.2"
 audio_thread_priority = { version = "0.36", optional = true, default-features = false }
-jack = { version = "0.13.5", optional = true }
+jack = { path = "vendor/jack", optional = true }
 pulseaudio = { version = "0.3", optional = true }
 futures-executor = { version = "0.3", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true, features = [
@@ -183,7 +185,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 objc2 = { version = "0.6" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-jack = { version = "0.13.5", optional = true }
+jack = { path = "vendor/jack", optional = true }
 
 [target.'cfg(any(target_os = "ios", target_os = "tvos", target_os = "visionos"))'.dependencies]
 block2 = "0.6"
