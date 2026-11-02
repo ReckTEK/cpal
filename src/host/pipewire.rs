@@ -5,6 +5,7 @@ use std::sync::{
 
 use device::{Class, Device, Devices, init_devices};
 use stream::PwInitGuard;
+pub use stream::with_init_lock;
 
 use crate::{DeviceChangeCallback, DeviceWatcher, Error, ErrorKind, traits::HostTrait};
 

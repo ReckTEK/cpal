@@ -23,7 +23,7 @@ pub(crate) mod aaudio;
 ))]
 pub(crate) mod alsa;
 
-#[cfg(all(windows, feature = "asio"))]
+#[cfg(all(windows, target_arch = "x86_64", feature = "asio"))]
 pub(crate) mod asio;
 
 #[cfg(all(

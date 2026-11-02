@@ -50,6 +50,17 @@ static PW_INIT_COUNT: Mutex<usize> = Mutex::new(0);
 /// RAII guard that keeps the PipeWire library initialised for its lifetime.
 pub(crate) struct PwInitGuard;
 
+/// Runs `f` while nothing in this process can be in `pw_init` or `pw_deinit`.
+///
+/// `pipewire-jack`'s libjack calls `pw_init` in a library constructor, so loading it holds the
+/// loader's lock and then wants PipeWire's. `pw_init` itself holds PipeWire's and then loads plugins,
+/// which wants the loader's. Two threads doing one each deadlock for good. Everything that may load
+/// libjack goes through here, and every `pw_init` and `pw_deinit` of ours holds the same lock.
+pub fn with_init_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _count = PW_INIT_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
 impl PwInitGuard {
     pub(crate) fn new() -> Self {
         let mut count = PW_INIT_COUNT.lock().unwrap_or_else(|e| e.into_inner());

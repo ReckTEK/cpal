@@ -129,9 +129,10 @@ pub trait HostTrait {
     /// way to learn about changes returns [`ErrorKind::UnsupportedOperation`].
     ///
     /// How changes are found depends on the host: WASAPI and CoreAudio use the operating
-    /// system's notifications; ALSA, PulseAudio and PipeWire compare the device list every two
-    /// seconds, so they report a change late and cannot see a default-device change that does not
-    /// alter the ids they list.
+    /// system's notifications; PipeWire listens to its registry and default-device metadata; ALSA
+    /// and PulseAudio compare the device list and the defaults every two seconds, so they report a
+    /// change late. A change that could not be followed, a server restart say, is reported as
+    /// [`DeviceChange::Unknown`](crate::DeviceChange::Unknown).
     ///
     /// # Errors
     ///

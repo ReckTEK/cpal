@@ -36,6 +36,7 @@ pub mod audio {
     // Hidden from "default device" pickers but still directly connectable.
     pub const SINK_INTERNAL: &str = "Audio/Sink/Internal";
     pub const SOURCE_INTERNAL: &str = "Audio/Source/Internal";
+    pub const SOURCE_VIRTUAL: &str = "Audio/Source/Virtual";
     pub const DUPLEX_INTERNAL: &str = "Audio/Duplex/Internal";
 }
 

@@ -36,18 +36,19 @@ fn remember(name: &str, info: &DriverInfo) {
         .insert(name.to_owned(), info.clone());
 }
 
-fn read_driver(name: &str) -> Option<DriverInfo> {
-    match Session::probe(name) {
-        Ok(info) => {
-            remember(name, &info);
-            Some(info)
-        }
-        Err(_) => KNOWN
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|known| known.get(name).cloned()),
+/// What a driver offers: read once, then remembered. A driver that cannot be read says why.
+fn read_driver(name: &str) -> Result<DriverInfo, Error> {
+    let known = KNOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|known| known.get(name).cloned());
+    if let Some(info) = known {
+        return Ok(info);
     }
+    let info = Session::probe(name)?;
+    remember(name, &info);
+    Ok(info)
 }
 
 /// The host for ASIO.
@@ -71,25 +72,27 @@ impl HostTrait for Host {
         !registry::driver_names().is_empty()
     }
 
+    /// The registry's names. No driver is loaded until something asks what it can do.
     fn devices(&self) -> Result<Self::Devices, Error> {
         let devices: Vec<Device> = registry::driver_names()
             .into_iter()
-            .filter_map(|name| {
-                let info = read_driver(&name)?;
-                Some(Device { name, info })
-            })
+            .map(|name| Device { name })
             .collect();
         Ok(devices.into_iter())
     }
 
     fn default_input_device(&self) -> Option<Self::Device> {
         // ASIO has no default device: the first that has inputs.
-        self.devices().ok()?.find(|d| d.info.inputs > 0)
+        self.devices()
+            .ok()?
+            .find(|d| d.info().is_ok_and(|info| info.inputs > 0))
     }
 
     fn default_output_device(&self) -> Option<Self::Device> {
         // ASIO has no default device: the first that has outputs.
-        self.devices().ok()?.find(|d| d.info.outputs > 0)
+        self.devices()
+            .ok()?
+            .find(|d| d.info().is_ok_and(|info| info.outputs > 0))
     }
 }
 
@@ -97,7 +100,6 @@ impl HostTrait for Host {
 #[derive(Clone, Debug)]
 pub struct Device {
     name: String,
-    info: DriverInfo,
 }
 
 impl PartialEq for Device {
@@ -121,14 +123,18 @@ impl std::fmt::Display for Device {
 }
 
 impl Device {
-    fn configs(&self, channels: u32) -> Vec<SupportedStreamConfigRange> {
-        let sizes = self.info.buffer_sizes;
+    fn info(&self) -> Result<DriverInfo, Error> {
+        read_driver(&self.name)
+    }
+
+    fn configs(&self, info: &DriverInfo, channels: u32) -> Vec<SupportedStreamConfigRange> {
+        let sizes = info.buffer_sizes;
         let buffer = SupportedBufferSize::Range {
             min: sizes.min,
             max: sizes.max,
         };
         let mut configs = Vec::new();
-        for &rate in &self.info.sample_rates {
+        for &rate in &info.sample_rates {
             for count in 1..=channels.min(u32::from(ChannelCount::MAX)) {
                 configs.push(SupportedStreamConfigRange::new(
                     count as ChannelCount,
@@ -142,24 +148,28 @@ impl Device {
         configs
     }
 
-    fn default_config(&self, channels: u32) -> Result<SupportedStreamConfig, Error> {
+    fn default_config(
+        &self,
+        info: &DriverInfo,
+        channels: u32,
+    ) -> Result<SupportedStreamConfig, Error> {
         if channels == 0 {
             return Err(Error::with_message(
                 ErrorKind::UnsupportedOperation,
                 "this ASIO driver has no channels in that direction",
             ));
         }
-        let rate = if self.info.sample_rate > 0.0 {
-            self.info.sample_rate as u32
+        let rate = if info.sample_rate > 0.0 {
+            info.sample_rate as u32
         } else {
-            *self.info.sample_rates.first().ok_or_else(|| {
+            *info.sample_rates.first().ok_or_else(|| {
                 Error::with_message(
                     ErrorKind::UnsupportedConfig,
                     "this ASIO driver accepts none of the common sample rates",
                 )
             })?
         };
-        let sizes = self.info.buffer_sizes;
+        let sizes = info.buffer_sizes;
         Ok(SupportedStreamConfig::new(
             channels.min(u32::from(ChannelCount::MAX)) as ChannelCount,
             rate,
@@ -228,14 +238,22 @@ impl DeviceTrait for Device {
     type Stream = Stream;
 
     fn description(&self) -> Result<DeviceDescription, Error> {
-        let direction = crate::device_description::direction_from_counts(
-            Some(self.info.inputs.min(u32::from(ChannelCount::MAX)) as ChannelCount),
-            Some(self.info.outputs.min(u32::from(ChannelCount::MAX)) as ChannelCount),
-        );
-        Ok(DeviceDescriptionBuilder::new(&self.name)
-            .driver(&self.name)
-            .direction(direction)
-            .build())
+        // Only from what is already known: a description must not load a driver.
+        let known = KNOWN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|known| known.get(&self.name).cloned());
+        let builder = DeviceDescriptionBuilder::new(&self.name).driver(&self.name);
+        Ok(match known {
+            Some(info) => builder
+                .direction(crate::device_description::direction_from_counts(
+                    Some(info.inputs.min(u32::from(ChannelCount::MAX)) as ChannelCount),
+                    Some(info.outputs.min(u32::from(ChannelCount::MAX)) as ChannelCount),
+                ))
+                .build(),
+            None => builder.build(),
+        })
     }
 
     fn id(&self) -> Result<DeviceId, Error> {
@@ -243,19 +261,23 @@ impl DeviceTrait for Device {
     }
 
     fn supported_input_configs(&self) -> Result<Self::SupportedInputConfigs, Error> {
-        Ok(self.configs(self.info.inputs).into_iter())
+        let info = self.info()?;
+        Ok(self.configs(&info, info.inputs).into_iter())
     }
 
     fn supported_output_configs(&self) -> Result<Self::SupportedOutputConfigs, Error> {
-        Ok(self.configs(self.info.outputs).into_iter())
+        let info = self.info()?;
+        Ok(self.configs(&info, info.outputs).into_iter())
     }
 
     fn default_input_config(&self) -> Result<SupportedStreamConfig, Error> {
-        self.default_config(self.info.inputs)
+        let info = self.info()?;
+        self.default_config(&info, info.inputs)
     }
 
     fn default_output_config(&self) -> Result<SupportedStreamConfig, Error> {
-        self.default_config(self.info.outputs)
+        let info = self.info()?;
+        self.default_config(&info, info.outputs)
     }
 
     fn build_input_stream_raw<D, E>(

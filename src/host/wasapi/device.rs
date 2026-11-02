@@ -994,6 +994,7 @@ impl Device {
                 stream_latency,
                 low_latency: low_latency_period.is_some(),
                 exclusive: false,
+                packed24: false,
                 live_period: Arc::new(AtomicU32::new(period_frames)),
                 skip_callback: Arc::new(AtomicBool::new(false)),
                 fill_usec: Arc::new(AtomicU64::new(0)),
@@ -1119,6 +1120,7 @@ impl Device {
                 stream_latency,
                 low_latency: low_latency_period.is_some(),
                 exclusive: false,
+                packed24: false,
                 live_period: Arc::new(AtomicU32::new(period_frames)),
                 skip_callback: Arc::new(AtomicBool::new(false)),
                 fill_usec: Arc::new(AtomicU64::new(0)),
@@ -1615,7 +1617,7 @@ unsafe fn initialize_low_latency(
     // SAFETY: `format` is a valid format and no session GUID is passed.
     unsafe { client3.InitializeSharedAudioStream(flags, period, format, None) }.ok()?;
     // SAFETY: the client is now initialized.
-    Some(unsafe { current_engine_period(&client3) }.map_or(period, |current| current.min(period)))
+    Some(unsafe { current_engine_period(&client3) }.unwrap_or(period))
 }
 
 /// A speaker mask for a channel count: the usual layouts, and direct channels for anything else.
@@ -1646,6 +1648,28 @@ fn exclusive_wave_format(
     wave.Format.cbSize = (mem::size_of::<Audio::WAVEFORMATEXTENSIBLE>()
         - mem::size_of::<Audio::WAVEFORMATEX>()) as u16;
     Some(wave)
+}
+
+/// The packed 24-bit form, for hardware that takes nothing else at that depth.
+fn packed24_wave_format(rate: SampleRate, channels: u16) -> Audio::WAVEFORMATEXTENSIBLE {
+    let block = channels * 3;
+    Audio::WAVEFORMATEXTENSIBLE {
+        Format: Audio::WAVEFORMATEX {
+            wFormatTag: KernelStreaming::WAVE_FORMAT_EXTENSIBLE as u16,
+            nChannels: channels,
+            nSamplesPerSec: rate,
+            nAvgBytesPerSec: rate * u32::from(block),
+            nBlockAlign: block,
+            wBitsPerSample: 24,
+            cbSize: (mem::size_of::<Audio::WAVEFORMATEXTENSIBLE>()
+                - mem::size_of::<Audio::WAVEFORMATEX>()) as u16,
+        },
+        Samples: Audio::WAVEFORMATEXTENSIBLE_0 {
+            wValidBitsPerSample: 24,
+        },
+        dwChannelMask: speaker_mask(channels),
+        SubFormat: KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM,
+    }
 }
 
 /// Walks the sensible formats for an exclusive stream, asking `is_supported` for each, and returns
@@ -1746,33 +1770,62 @@ impl Device {
             .map(WaveFormatExPtr)
             .map(|mix| unsafe { (*mix.0).nChannels })
             .unwrap_or(config.channels);
-        let (rate, channels, format) = negotiate_exclusive_format(
+        // Anything but a plain "not that format" means the device is the trouble, and asking about
+        // more formats would only hide it.
+        let mut failure: Option<windows::core::Error> = None;
+        let mut asks = |wave: &Audio::WAVEFORMATEXTENSIBLE| -> bool {
+            if failure.is_some() {
+                return false;
+            }
+            // SAFETY: `wave` is a valid format, live for the call.
+            let answer = unsafe {
+                client.IsFormatSupported(Audio::AUDCLNT_SHAREMODE_EXCLUSIVE, &wave.Format, None)
+            };
+            if answer.0 == 0 {
+                return true;
+            }
+            // S_FALSE and a refused format are answers; some drivers refuse with E_INVALIDARG.
+            let refused = answer.0 == 1
+                || answer == Audio::AUDCLNT_E_UNSUPPORTED_FORMAT
+                || answer == windows::Win32::Foundation::E_INVALIDARG;
+            if !refused {
+                failure = Some(answer.into());
+            }
+            false
+        };
+        let mut packed24 = false;
+        let negotiated = negotiate_exclusive_format(
             config.sample_rate,
             config.channels,
             device_channels,
             |rate, channels, format| {
-                exclusive_wave_format(rate, channels, format).is_some_and(|wave| {
-                    // SAFETY: `wave` is a valid format, live for the call.
-                    unsafe {
-                        is_format_supported(
-                            &client,
-                            &wave.Format,
-                            Audio::AUDCLNT_SHAREMODE_EXCLUSIVE,
-                        )
-                    }
-                    .unwrap_or(false)
-                })
+                if exclusive_wave_format(rate, channels, format).is_some_and(|wave| asks(&wave)) {
+                    packed24 = false;
+                    return true;
+                }
+                if format == SampleFormat::I24 && asks(&packed24_wave_format(rate, channels)) {
+                    packed24 = true;
+                    return true;
+                }
+                false
             },
-        )
-        .ok_or_else(|| {
+        );
+        if let Some(error) = failure {
+            return Err(exclusive_error(error));
+        }
+        let (rate, channels, format) = negotiated.ok_or_else(|| {
             Error::with_message(
                 ErrorKind::UnsupportedConfig,
                 "the device accepts no common format in exclusive mode",
             )
         })?;
-        let wave = exclusive_wave_format(rate, channels, format).ok_or_else(|| {
-            Error::with_message(ErrorKind::UnsupportedConfig, "no format for this stream")
-        })?;
+        let wave = if packed24 {
+            packed24_wave_format(rate, channels)
+        } else {
+            exclusive_wave_format(rate, channels, format).ok_or_else(|| {
+                Error::with_message(ErrorKind::UnsupportedConfig, "no format for this stream")
+            })?
+        };
 
         let mut default_period = 0i64;
         let mut minimum_period = 0i64;
@@ -1863,6 +1916,7 @@ impl Device {
                 stream_latency,
                 low_latency: false,
                 exclusive: true,
+                packed24,
                 live_period: Arc::new(AtomicU32::new(max_frames_in_buffer)),
                 skip_callback: Arc::new(AtomicBool::new(false)),
                 fill_usec: Arc::new(AtomicU64::new(0)),

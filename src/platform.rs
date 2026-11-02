@@ -38,9 +38,21 @@ pub mod wasapi {
     pub use crate::host::wasapi::{negotiate_exclusive_format, render_underran};
 }
 
+/// See [`with_pipewire_init_lock`].
+#[cfg(all(
+    any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+    ),
+    feature = "pipewire",
+))]
+pub use crate::host::pipewire::with_init_lock as with_pipewire_init_lock;
+
 /// The ASIO driver binding and session, for drivers that are not in the registry: tests give it a
 /// driver object of their own.
-#[cfg(all(windows, feature = "asio"))]
+#[cfg(all(windows, target_arch = "x86_64", feature = "asio"))]
 pub mod asio {
     pub use crate::host::asio::{driver, session};
 }
@@ -642,7 +654,17 @@ macro_rules! impl_platform_host {
                     $(
                         $(#[cfg($feat)])?
                         HostInner::$HostVariant(ref h) => {
-                            crate::traits::HostTrait::watch_devices(h, callback)
+                            // Hosts call this from their own threads, some across C frames: a
+                            // panic stops here.
+                            let mut callback = callback;
+                            crate::traits::HostTrait::watch_devices(
+                                h,
+                                Box::new(move |change| {
+                                    let _ = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| callback(change)),
+                                    );
+                                }),
+                            )
                         }
                     )*
                 }
@@ -986,12 +1008,12 @@ mod platform_impl {
 mod platform_impl {
     #[cfg(feature = "jack")]
     use super::JackHost;
-    #[cfg(feature = "asio")]
+    #[cfg(all(target_arch = "x86_64", feature = "asio"))]
     use crate::host::asio::Host as AsioHost;
     use crate::host::wasapi::Host as WasapiHost;
 
     impl_platform_host!(
-        #[cfg(feature = "asio")] Asio "ASIO" => AsioHost,
+        #[cfg(all(target_arch = "x86_64", feature = "asio"))] Asio "ASIO" => AsioHost,
         Wasapi "WASAPI" => WasapiHost,
         #[cfg(feature = "jack")] Jack "JACK" => JackHost,
         #[cfg(feature = "custom")] Custom => super::CustomHost,

@@ -324,6 +324,8 @@ pub struct StreamInner {
     pub low_latency: bool,
     // Exclusive mode: each event wants exactly one whole buffer, and padding means nothing.
     pub exclusive: bool,
+    // Exclusive mode at 24 bits in 3 bytes, which the stream's I24 is not: it goes through a scratch.
+    pub packed24: bool,
     // What `Stream::buffer_size` reports.
     pub live_period: Arc<AtomicU32>,
     // Raised by `stop()` and `pause()` so the audio loop skips the user callback.
@@ -615,8 +617,10 @@ fn process_commands(run_context: &mut RunContext) -> Result<bool, Error> {
                     // PlayStream also fires on resume from pause, where the buffer wasn't reset
                     // and may already hold real, unplayed data.
                     let cold_start = match run_context.stream.client_flow {
+                        // In exclusive mode padding has no meaning: always prime.
                         AudioClientFlow::Render { .. } => {
-                            get_available_frames(&run_context.stream)? > 0
+                            run_context.stream.exclusive
+                                || get_available_frames(&run_context.stream)? > 0
                         }
                         AudioClientFlow::Capture { .. } => false,
                     };
@@ -718,7 +722,9 @@ fn run_input(
     .unwrap_or_default();
 
     let stream = &run_ctxt.stream;
-    let scratch_len = if stream.sample_format == SampleFormat::I24 {
+    let scratch_len = if stream.packed24 {
+        stream.max_frames_in_buffer as usize * stream.config.channels as usize
+    } else if stream.sample_format == SampleFormat::I24 {
         stream.max_frames_in_buffer as usize * stream.bytes_per_frame as usize / size_of::<i32>()
     } else {
         // The scratch buffer won't be used in this case.
@@ -783,6 +789,15 @@ fn run_output(
     };
     let mut frames_written: u64 = 0;
     let mut pace = RenderPace::default();
+    let mut scratch = vec![
+        0i32;
+        if run_ctxt.stream.packed24 {
+            run_ctxt.stream.max_frames_in_buffer as usize * run_ctxt.stream.config.channels as usize
+        } else {
+            0
+        }
+    ]
+    .into_boxed_slice();
 
     loop {
         match process_commands_and_await_signal(&mut run_ctxt, error_callback) {
@@ -801,6 +816,7 @@ fn run_output(
             clock_frequency,
             &mut frames_written,
             &mut pace,
+            &mut scratch,
         ) {
             emit_error(error_callback, err);
             break;
@@ -957,7 +973,15 @@ fn process_input(
 
             debug_assert!(!buffer.is_null());
             let byte_count = frames_available as usize * stream.bytes_per_frame as usize;
-            let data = if stream.sample_format == SampleFormat::I24 {
+            let data = if stream.packed24 {
+                let source = slice::from_raw_parts(buffer.cast::<u8>(), byte_count);
+                let dst = &mut scratch_buffer[..byte_count / 3];
+                for (sample, bytes) in dst.iter_mut().zip(source.chunks_exact(3)) {
+                    // Into the top of the word and back, so the sign comes along.
+                    *sample = i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8;
+                }
+                dst.as_mut_ptr().cast()
+            } else if stream.sample_format == SampleFormat::I24 {
                 // WASAPI stores i24 in the upper bits
                 let source_data =
                     slice::from_raw_parts(buffer.cast(), byte_count / size_of::<i32>());
@@ -975,7 +999,11 @@ fn process_input(
                 buffer.cast()
             };
 
-            let len = byte_count / stream.sample_format.sample_size();
+            let len = if stream.packed24 {
+                byte_count / 3
+            } else {
+                byte_count / stream.sample_format.sample_size()
+            };
             let data = Data::from_parts(data, len, stream.sample_format);
 
             if !stream.skip_callback.load(Ordering::Relaxed) {
@@ -1000,6 +1028,7 @@ fn process_output(
     clock_frequency: u64,
     frames_written: &mut u64,
     pace: &mut RenderPace,
+    scratch: &mut [i32],
 ) -> Result<(), Error> {
     // The number of frames available for writing. In exclusive mode the event means the whole
     // buffer is due, and the padding has no meaning.
@@ -1011,9 +1040,28 @@ fn process_output(
     if frames_free == 0 {
         return Ok(());
     }
-    let padding = stream.max_frames_in_buffer - frames_free;
+    let padding = if stream.exclusive {
+        0
+    } else {
+        stream.max_frames_in_buffer - frames_free
+    };
     let frames_available = if stream.low_latency && !stream.exclusive {
-        frames_free.min(stream.period_frames.max(1))
+        // Up to one period queued: the period known at the start, or the time since the last write
+        // if the engine has since slowed down. Padding read at each event keeps this from growing.
+        let observed = match pace.last_write {
+            Some((at, _)) => {
+                let (now, _) = clock_position(stream)?;
+                let elapsed = now.saturating_duration_since(at).as_secs_f64();
+                (elapsed * f64::from(stream.config.sample_rate)).round() as FrameCount
+            }
+            None => 0,
+        };
+        let target = stream.period_frames.max(observed).max(1);
+        let wanted = target.saturating_sub(padding);
+        if wanted == 0 {
+            return Ok(());
+        }
+        wanted.min(frames_free)
     } else {
         frames_free
     };
@@ -1036,16 +1084,31 @@ fn process_output(
     }
 
     unsafe {
-        let buffer = render_client.GetBuffer(frames_available)?;
+        let buffer = match render_client.GetBuffer(frames_available) {
+            Ok(buffer) => buffer,
+            // The device has no room this time; there is another event coming.
+            Err(error) if error.code() == Audio::AUDCLNT_E_BUFFER_TOO_LARGE => return Ok(()),
+            Err(error) => return Err(Error::from(error)),
+        };
 
         debug_assert!(!buffer.is_null());
 
         let byte_count = frames_available as usize * stream.bytes_per_frame as usize;
         let buffer_slice = std::slice::from_raw_parts_mut(buffer, byte_count);
-        fill_equilibrium(buffer_slice, stream.sample_format);
-
-        let data = buffer as *mut ();
-        let len = byte_count / stream.sample_format.sample_size();
+        let len = if stream.packed24 {
+            frames_available as usize * stream.config.channels as usize
+        } else {
+            byte_count / stream.sample_format.sample_size()
+        };
+        // Packed 24-bit samples go through a buffer of 4-byte ones, which is what the format means
+        // to everything above.
+        let data: *mut () = if stream.packed24 {
+            scratch[..len].fill(0);
+            scratch.as_mut_ptr().cast()
+        } else {
+            fill_equilibrium(buffer_slice, stream.sample_format);
+            buffer as *mut ()
+        };
         let mut data = Data::from_parts(data, len, stream.sample_format);
         let sample_rate = stream.config.sample_rate;
         let timestamp = output_timestamp(stream, sample_rate, clock_frequency, *frames_written)?;
@@ -1064,7 +1127,11 @@ fn process_output(
         data_callback(&mut data, &CallbackInfo { timestamp, xrun });
         pace.last_write = Some((timestamp.callback, padding + frames_available));
 
-        if stream.sample_format == SampleFormat::I24 {
+        if stream.packed24 {
+            for (bytes, sample) in buffer_slice.chunks_exact_mut(3).zip(&scratch[..len]) {
+                bytes.copy_from_slice(&sample.to_le_bytes()[..3]);
+            }
+        } else if stream.sample_format == SampleFormat::I24 {
             // WASAPI stores i24 in the upper bits
             #[expect(
                 clippy::cast_ptr_alignment,
@@ -1108,8 +1175,9 @@ pub fn render_underran(
     padding == 0 && elapsed > queued_time + queued_time / 2
 }
 
-/// A low-latency stream's period can be shorter than the one it asked for when another client asked
-/// for less. It is read after each start, a snapshot: Windows tells nothing about later changes.
+/// A low-latency stream runs at the engine's period, which other clients can hold at another value
+/// than the one it asked for. This reads it after each start; between starts the render loop
+/// follows the time between its own wakes.
 fn refresh_period(stream: &mut StreamInner) {
     if !stream.low_latency || stream.exclusive {
         return;
@@ -1117,7 +1185,7 @@ fn refresh_period(stream: &mut StreamInner) {
     if let Ok(client) = stream.audio_client.cast::<Audio::IAudioClient3>() {
         // SAFETY: the client is initialized and started.
         if let Some(current) = unsafe { super::device::current_engine_period(&client) } {
-            stream.period_frames = stream.period_frames.min(current);
+            stream.period_frames = current;
             stream
                 .live_period
                 .store(stream.period_frames, Ordering::Release);

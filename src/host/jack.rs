@@ -49,6 +49,22 @@ impl Host {
             start_server_automatically: false,
             devices_created: vec![],
         };
+        // The first call into JACK is what first loads libjack, which may be PipeWire's and start
+        // PipeWire as it loads. It must not cross a `pw_init` on another thread. Done here on its
+        // own, so a slow server below holds up nobody.
+        #[cfg(all(
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+            ),
+            feature = "pipewire",
+        ))]
+        crate::host::pipewire::with_init_lock(|| {
+            #[expect(deprecated, reason = "wanted here only because it needs no client")]
+            let _ = std::panic::catch_unwind(jack::get_time);
+        });
         // Devices don't exist for JACK, they have to be created
         host.initialize_default_devices();
         Ok(host)

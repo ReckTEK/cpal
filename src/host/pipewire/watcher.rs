@@ -55,6 +55,7 @@ fn is_device_class(class: &str) -> bool {
             | audio::DUPLEX
             | audio::SINK_INTERNAL
             | audio::SOURCE_INTERNAL
+            | audio::SOURCE_VIRTUAL
             | audio::DUPLEX_INTERNAL
     )
 }
@@ -203,23 +204,27 @@ fn run_connection(
                     let Ok(metadata) = registry.bind::<Metadata, _>(global) else {
                         return;
                     };
-                    let settled = settled.clone();
                     let callback = callback.clone();
+                    // The first value of each is what was already there. It can come after the
+                    // list has settled, since the bind is answered later, so values are compared.
+                    let sink: RefCell<Option<String>> = RefCell::new(None);
+                    let source: RefCell<Option<String>> = RefCell::new(None);
                     let listener = metadata
                         .add_listener_local()
-                        .property(move |_subject, key, _kind, _value| {
-                            // The first values arrive with the bind and are no change.
-                            if settled.get() {
-                                let change = match key {
-                                    Some(default::SINK) => Some(DeviceChange::DefaultOutputChanged),
-                                    Some(default::SOURCE) => {
-                                        Some(DeviceChange::DefaultInputChanged)
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(change) = change {
-                                    (*callback.borrow_mut())(change);
+                        .property(move |_subject, key, _kind, value| {
+                            let (last, change) = match key {
+                                Some(default::SINK) => (&sink, DeviceChange::DefaultOutputChanged),
+                                Some(default::SOURCE) => {
+                                    (&source, DeviceChange::DefaultInputChanged)
                                 }
+                                _ => return 0,
+                            };
+                            let value = value.unwrap_or("");
+                            let mut last = last.borrow_mut();
+                            let changed = last.as_deref().is_some_and(|old| old != value);
+                            *last = Some(value.to_owned());
+                            if changed {
+                                (*callback.borrow_mut())(change);
                             }
                             0
                         })

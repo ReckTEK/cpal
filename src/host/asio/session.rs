@@ -12,7 +12,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
@@ -45,8 +45,63 @@ static CALLBACKS: Callbacks = Callbacks {
 
 /// The running session's shared state, for the callbacks.
 static CURRENT: AtomicPtr<Shared> = AtomicPtr::new(ptr::null_mut());
-/// The one session of this process. Held briefly, and never by the audio thread.
-static ACTIVE: Mutex<Option<(String, Weak<Session>)>> = Mutex::new(None);
+/// Who holds the process's one place.
+type Place = Option<(String, Weak<Session>)>;
+
+/// The one session of this process. Never touched by the audio thread. The place stays taken until the
+/// control thread has finished and the driver is gone, however long after the last `Arc` that is: a
+/// dead `Weak` means closing, not free.
+static ACTIVE: Mutex<Place> = Mutex::new(None);
+/// Signalled when the place comes free.
+static FREED: Condvar = Condvar::new();
+/// How long to wait for a closing session before calling the driver busy.
+const CLOSING_LIMIT: Duration = Duration::from_secs(10);
+
+/// Takes the lock on the place, waiting out a session that is closing.
+fn settled_place() -> Result<MutexGuard<'static, Place>, Error> {
+    let deadline = Instant::now() + CLOSING_LIMIT;
+    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    while active
+        .as_ref()
+        .is_some_and(|(_, session)| session.strong_count() == 0)
+    {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::with_message(
+                ErrorKind::DeviceBusy,
+                "the last ASIO driver is taking too long to close",
+            ));
+        }
+        active = FREED
+            .wait_timeout(active, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    Ok(active)
+}
+
+/// Gives up the place when the control thread ends, even by a panic.
+struct ReleasePlace {
+    shared: *const Shared,
+    armed: bool,
+}
+
+impl Drop for ReleasePlace {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _ = CURRENT.compare_exchange(
+            self.shared.cast_mut(),
+            ptr::null_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        *active = None;
+        FREED.notify_all();
+    }
+}
 
 /// What a session is asked to run at.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -116,7 +171,9 @@ struct Slot {
     callback: UnsafeCell<StreamCallback>,
     scratch: UnsafeCell<Vec<f32>>,
     enabled: AtomicBool,
+    /// It panicked. The closure's state cannot be trusted, so it is never called again.
     failed: AtomicBool,
+    failure_reported: AtomicBool,
 }
 
 struct Shared {
@@ -138,6 +195,8 @@ struct Shared {
     rate_changed: AtomicBool,
     next_position: AtomicU64,
     switches: AtomicU64,
+    /// The size the driver last asked for, 0 for none.
+    period_wanted: AtomicU32,
     dither: UnsafeCell<u32>,
     origin: Instant,
 }
@@ -165,21 +224,30 @@ impl Shared {
         StreamInstant::new(elapsed.as_secs(), elapsed.subsec_nanos())
     }
 
-    /// Waits until no buffer switch that began before this call is still running.
-    fn wait_for_switch_to_end(&self) {
-        let seen = self.switch_sequence.load(Ordering::Acquire);
+    /// Waits until no buffer switch that began before this call is still running. False when one
+    /// still is at the deadline: what it uses must then never be freed.
+    ///
+    /// The sequence and the slot pointers are all sequentially consistent: this side stores a pointer
+    /// and then loads the sequence, the switch adds to the sequence and then loads the pointer, and
+    /// anything weaker lets both miss the other.
+    fn wait_for_switch_to_end(&self) -> bool {
+        let seen = self.switch_sequence.load(Ordering::SeqCst);
         if seen % 2 == 0 {
-            return;
+            return true;
         }
         let deadline = Instant::now() + Duration::from_secs(1);
-        while self.switch_sequence.load(Ordering::Acquire) == seen && Instant::now() < deadline {
+        while self.switch_sequence.load(Ordering::SeqCst) == seen {
+            if Instant::now() >= deadline {
+                return false;
+            }
             thread::sleep(Duration::from_millis(1));
         }
+        true
     }
 
     /// One buffer switch: input to its stream, then output from its stream, then `outputReady`.
     fn switch(&self, index: usize, position: Option<u64>) {
-        self.switch_sequence.fetch_add(1, Ordering::AcqRel);
+        self.switch_sequence.fetch_add(1, Ordering::SeqCst);
         // SAFETY: the layout changes only while the driver is stopped, and it is running.
         let layout = unsafe { &*self.layout.get() };
         let period = self.period.load(Ordering::Relaxed) as usize;
@@ -198,7 +266,7 @@ impl Shared {
         let now = self.now();
         let frames_time = |frames: u64| Duration::from_secs_f64(frames as f64 / rate);
 
-        let input = self.input.load(Ordering::Acquire);
+        let input = self.input.load(Ordering::SeqCst);
         if !input.is_null() {
             // SAFETY: a slot stays alive until `wait_for_switch_to_end` after it left this pointer.
             let slot = unsafe { &*input };
@@ -219,8 +287,9 @@ impl Shared {
                         );
                     }
                 }
+                // The driver's figures already hold the block, by the interface's definition.
                 let captured = now
-                    .checked_sub(frames_time(period as u64 + u64::from(state.input_latency)))
+                    .checked_sub(frames_time(u64::from(state.input_latency)))
                     .unwrap_or(StreamInstant::ZERO);
                 let info = CallbackInfo::new(
                     StreamTimestamp {
@@ -248,7 +317,7 @@ impl Shared {
             }
         }
 
-        let output = self.output.load(Ordering::Acquire);
+        let output = self.output.load(Ordering::SeqCst);
         let mut written = 0;
         if !output.is_null() {
             // SAFETY: as for the input slot.
@@ -257,7 +326,7 @@ impl Shared {
                 // SAFETY: as for the input slot.
                 let scratch = unsafe { &mut *slot.scratch.get() };
                 scratch[..period * slot.channels].fill(0.0);
-                let heard = now + frames_time(period as u64 + u64::from(state.output_latency));
+                let heard = now + frames_time(u64::from(state.output_latency));
                 let info = CallbackInfo::new(
                     StreamTimestamp {
                         callback: now,
@@ -341,8 +410,9 @@ unsafe extern "system" fn buffer_switch_time_info(
     if let Some(shared) = current() {
         // SAFETY: the driver passes a live structure, or null.
         let position = unsafe { time.as_ref() }.and_then(|time| {
-            let info = &time.time_info;
-            (info.flags & TIME_INFO_SAMPLE_POSITION_VALID != 0).then(|| info.sample_position.get())
+            let flags = time.time_info.flags;
+            let position = time.time_info.sample_position;
+            (flags & TIME_INFO_SAMPLE_POSITION_VALID != 0).then(|| position.get())
         });
         shared.switch(usize::from(index != 0), position);
     }
@@ -378,9 +448,19 @@ unsafe extern "system" fn asio_message(
         )),
         ENGINE_VERSION => 2,
         SUPPORTS_TIME_INFO => 1,
-        RESET_REQUEST | BUFFER_SIZE_CHANGE => {
+        RESET_REQUEST => {
             // Must not be acted on here: the control thread stops and rebuilds.
             if let Some(shared) = shared {
+                shared.reset_requested.store(true, Ordering::Release);
+            }
+            1
+        }
+        BUFFER_SIZE_CHANGE => {
+            // As a reset, at the size the driver names.
+            if let Some(shared) = shared {
+                shared
+                    .period_wanted
+                    .store(value.max(0) as u32, Ordering::Release);
                 shared.reset_requested.store(true, Ordering::Release);
             }
             1
@@ -408,7 +488,20 @@ struct Control {
     options: SessionOptions,
     running: bool,
     prepared: bool,
+    /// A buffer switch would not end: what it uses, the driver included, stays alive for good.
+    stuck: bool,
     errors: Vec<(*const Slot, ErrorCallbackArc)>,
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
+/// Calls an error callback. A panic in it stops here, on the control thread.
+fn emit(callback: &ErrorCallbackArc, error: Error) {
+    let _ = catch_unwind(AssertUnwindSafe(|| emit_error(callback, error)));
 }
 
 type Job = Box<dyn FnOnce(&mut Control) + Send>;
@@ -475,6 +568,12 @@ impl Control {
         }
         driver.create_buffers(&mut infos, period, &CALLBACKS)?;
         self.prepared = true;
+        if infos.iter().any(|i| i.buffers.iter().any(|b| b.is_null())) {
+            return Err(Error::with_message(
+                ErrorKind::BackendError,
+                "the ASIO driver made buffers with nothing in them",
+            ));
+        }
 
         let channel = |index: usize| ChannelBuffers {
             halves: [
@@ -519,7 +618,12 @@ impl Control {
         ] {
             // SAFETY: the driver is stopped, so nothing else touches a slot's scratch.
             if let Some(slot) = unsafe { slot.as_ref() } {
-                unsafe { (*slot.scratch.get()).resize(period as usize * slot.channels, 0.0) };
+                // Zeroed as well: fewer channels now would leave old samples on the last ones.
+                unsafe {
+                    let scratch = &mut *slot.scratch.get();
+                    scratch.clear();
+                    scratch.resize(period as usize * slot.channels, 0.0);
+                }
             }
         }
         Ok(())
@@ -537,13 +641,15 @@ impl Control {
         if self.running {
             let _ = self.driver.stop();
             self.running = false;
-            self.shared.wait_for_switch_to_end();
+            if !self.shared.wait_for_switch_to_end() {
+                self.stuck = true;
+            }
         }
     }
 
     fn dispose(&mut self) {
         self.stop();
-        if self.prepared {
+        if self.prepared && !self.stuck {
             let _ = self.driver.dispose_buffers();
             self.prepared = false;
             // SAFETY: stopped, so no buffer switch reads the layout, and its pointers are now dead.
@@ -553,7 +659,7 @@ impl Control {
 
     fn report(&self, kind: ErrorKind, message: String) {
         for (_, callback) in &self.errors {
-            emit_error(callback, Error::with_message(kind, message.clone()));
+            emit(callback, Error::with_message(kind, message.clone()));
         }
     }
 
@@ -563,6 +669,10 @@ impl Control {
         if shared.reset_requested.swap(false, Ordering::AcqRel) {
             let was_running = self.running;
             self.dispose();
+            let wanted = shared.period_wanted.swap(0, Ordering::AcqRel);
+            if wanted > 0 {
+                self.options.period_frames = Some(wanted);
+            }
             let result = self
                 .prepare()
                 .and_then(|()| if was_running { self.start() } else { Ok(()) });
@@ -601,9 +711,11 @@ impl Control {
         }
         for (slot, callback) in &self.errors {
             // SAFETY: a slot is removed from this list before it is freed.
-            let failed = unsafe { (**slot).failed.swap(false, Ordering::AcqRel) };
-            if failed {
-                emit_error(
+            let slot = unsafe { &**slot };
+            if slot.failed.load(Ordering::Acquire)
+                && !slot.failure_reported.swap(true, Ordering::AcqRel)
+            {
+                emit(
                     callback,
                     Error::with_message(ErrorKind::BackendError, "a stream callback panicked"),
                 );
@@ -630,6 +742,7 @@ pub struct Session {
     shared: Arc<Shared>,
     jobs: Mutex<Option<mpsc::Sender<Job>>>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
+    control_thread: thread::ThreadId,
     options: SessionOptions,
 }
 
@@ -643,10 +756,8 @@ impl Session {
     where
         F: FnOnce() -> Result<Driver, Error> + Send + 'static,
     {
-        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((held, session)) = active.as_ref()
-            && session.strong_count() > 0
-        {
+        let mut active = settled_place()?;
+        if let Some((held, _)) = active.as_ref() {
             return Err(Error::with_message(
                 ErrorKind::DeviceBusy,
                 format!("the ASIO driver {held} is running, and a process can run only one"),
@@ -669,6 +780,7 @@ impl Session {
             rate_changed: AtomicBool::new(false),
             next_position: AtomicU64::new(0),
             switches: AtomicU64::new(0),
+            period_wanted: AtomicU32::new(0),
             dither: UnsafeCell::new(0x2545_F491),
             origin: Instant::now(),
         });
@@ -682,6 +794,10 @@ impl Session {
             .name("cpal_asio_control".to_owned())
             .spawn(move || {
                 crate::host::com::com_initialized();
+                let mut release = ReleasePlace {
+                    shared: Arc::as_ptr(&shared_thread),
+                    armed: false,
+                };
                 let prepared = make().and_then(|driver| {
                     // SAFETY: the desktop window is a valid window handle.
                     unsafe { driver.init(super::registry::system_handle()) }?;
@@ -692,6 +808,7 @@ impl Session {
                         options,
                         running: false,
                         prepared: false,
+                        stuck: false,
                         errors: Vec::new(),
                     };
                     match control.prepare() {
@@ -704,6 +821,7 @@ impl Session {
                 });
                 let mut control = match prepared {
                     Ok(control) => {
+                        release.armed = true;
                         let _ = ready_tx.send(Ok(()));
                         control
                     }
@@ -722,6 +840,15 @@ impl Session {
                     control.housekeeping();
                 }
                 control.dispose();
+                if control.stuck {
+                    // A switch is still in the driver and in this state. It will all outlive this.
+                    release.armed = false;
+                    std::mem::forget(control);
+                    std::mem::forget(release);
+                } else {
+                    drop(control);
+                    // `release` runs last: the driver is gone by then.
+                }
             })
             .map_err(|e| {
                 Error::with_message(
@@ -747,6 +874,7 @@ impl Session {
         let session = Arc::new(Session {
             shared,
             jobs: Mutex::new(Some(jobs_tx)),
+            control_thread: thread.thread().id(),
             thread: Mutex::new(Some(thread)),
             options,
         });
@@ -756,7 +884,7 @@ impl Session {
 
     /// The running session of the named driver, if it is that one.
     pub(crate) fn running(name: &str) -> Option<Arc<Session>> {
-        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let active = settled_place().ok()?;
         active
             .as_ref()
             .filter(|(held, _)| held == name)
@@ -765,20 +893,14 @@ impl Session {
 
     /// Whether any session runs right now.
     pub(crate) fn any_running() -> bool {
-        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        active
-            .as_ref()
-            .is_some_and(|(_, session)| session.strong_count() > 0)
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Loads a driver for a moment to read what it offers. Fails with `DeviceBusy` while a session
     /// runs, since a process can hold only one driver.
     pub(crate) fn probe(name: &str) -> Result<DriverInfo, Error> {
-        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if active
-            .as_ref()
-            .is_some_and(|(_, session)| session.strong_count() > 0)
-        {
+        let active = settled_place()?;
+        if active.is_some() {
             return Err(Error::with_message(
                 ErrorKind::DeviceBusy,
                 "another ASIO driver is running",
@@ -838,6 +960,13 @@ impl Session {
                 "the ASIO control thread has ended",
             )
         };
+        // An error callback runs on the control thread, which cannot also wait for itself.
+        if thread::current().id() == self.control_thread {
+            return Err(Error::with_message(
+                ErrorKind::DeviceBusy,
+                "a stream cannot be changed from its own error callback",
+            ));
+        }
         let (reply_tx, reply_rx) = mpsc::channel();
         let boxed: Job = Box::new(move |control: &mut Control| {
             let _ = reply_tx.send(job(control));
@@ -859,14 +988,13 @@ impl Session {
         error: ErrorCallbackArc,
     ) -> Result<SessionStream, Error> {
         let is_output = matches!(callback, StreamCallback::Output(_));
-        let state = self.state();
-        let period = state.period_frames as usize;
         let slot = Box::into_raw(Box::new(Slot {
             channels,
             callback: UnsafeCell::new(callback),
-            scratch: UnsafeCell::new(vec![0.0; period * channels]),
+            scratch: UnsafeCell::new(Vec::new()),
             enabled: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            failure_reported: AtomicBool::new(false),
         }));
         let address = slot as usize;
         let installed = self.run(move |control| {
@@ -889,12 +1017,16 @@ impl Session {
                     format!("the ASIO driver has {held} channels, {channels} were asked for"),
                 ));
             }
+            // Sized here: only this thread rebuilds, so the period cannot change until this returns.
+            let period = shared.period.load(Ordering::Acquire) as usize;
+            // SAFETY: the slot is not in place yet, so this is the only use of its cell.
+            unsafe { *(*(address as *const Slot)).scratch.get() = vec![0.0; period * channels] };
             if place
                 .compare_exchange(
                     ptr::null_mut(),
                     address as *mut Slot,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
                 )
                 .is_err()
             {
@@ -945,12 +1077,15 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Closing the channel ends the control thread's loop, which stops the driver.
+        // Closing the channel ends the control thread's loop, which stops the driver, and at its end
+        // gives up the place. From that thread itself (an error callback that dropped the last
+        // stream) there is nothing to wait for.
         self.jobs.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && thread.thread().id() != thread::current().id()
+        {
             let _ = thread.join();
         }
-        CURRENT.store(ptr::null_mut(), Ordering::Release);
     }
 }
 
@@ -974,8 +1109,9 @@ impl SessionStream {
 
     /// Starts the driver if it is not running, and this stream's callbacks.
     pub fn start(&self) -> Result<(), Error> {
+        self.session.run(Control::start)??;
         self.slot().enabled.store(true, Ordering::Release);
-        self.session.run(Control::start)?
+        Ok(())
     }
 
     /// Stops this stream's callbacks. Its channels go silent; the driver keeps running.
@@ -993,6 +1129,7 @@ impl Drop for SessionStream {
     fn drop(&mut self) {
         let slot = self.slot;
         let is_output = self.is_output;
+        self.slot().enabled.store(false, Ordering::Release);
         let done = self.session.run(move |control| {
             let shared = control.shared.clone();
             let place = if is_output {
@@ -1000,13 +1137,15 @@ impl Drop for SessionStream {
             } else {
                 &shared.input
             };
-            place.store(ptr::null_mut(), Ordering::Release);
+            place.store(ptr::null_mut(), Ordering::SeqCst);
             control
                 .errors
                 .retain(|(held, _)| *held != slot as *const Slot);
-            shared.wait_for_switch_to_end();
+            shared.wait_for_switch_to_end()
         });
-        if done.is_ok() {
+        // Anything else: a switch may still be using it, or it is still listed. A small leak is the
+        // price of never running freed code.
+        if done.is_ok_and(|ended| ended) {
             // SAFETY: the slot left its place and no buffer switch that saw it is still running.
             drop(unsafe { Box::from_raw(slot as *mut Slot) });
         }

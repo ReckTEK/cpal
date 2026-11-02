@@ -115,8 +115,8 @@ pub struct BufferInfo {
     pub buffers: [*mut c_void; 2],
 }
 
-/// `AsioTimeInfo`.
-#[repr(C)]
+/// `AsioTimeInfo`. The interface packs its structs to 4 bytes.
+#[repr(C, packed(4))]
 #[derive(Copy, Clone, Debug)]
 pub struct TimeInfo {
     /// Speed relative to nominal.
@@ -134,7 +134,7 @@ pub struct TimeInfo {
 }
 
 /// `ASIOTimeCode`.
-#[repr(C)]
+#[repr(C, packed(4))]
 #[derive(Copy, Clone, Debug)]
 pub struct TimeCode {
     /// Speed relative to nominal.
@@ -148,7 +148,7 @@ pub struct TimeCode {
 }
 
 /// `ASIOTime`.
-#[repr(C)]
+#[repr(C, packed(4))]
 #[derive(Copy, Clone, Debug)]
 pub struct AsioTime {
     /// Reserved.
