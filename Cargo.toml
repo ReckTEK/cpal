@@ -134,14 +134,14 @@ windows = { version = "0.62", features = [
 ] }
 audio_thread_priority = { version = "0.36", optional = true, default-features = false }
 windows-link = { version = "0.2", optional = true }
-jack = { path = "vendor/jack", optional = true }
+jack = { version = "0.13.5", path = "vendor/jack", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd"))'.dependencies]
 alsa = "0.12.1"
 alsa-sys = { version = "0.6.1", optional = true }
 libc = "0.2"
 audio_thread_priority = { version = "0.36", optional = true, default-features = false }
-jack = { path = "vendor/jack", optional = true }
+jack = { version = "0.13.5", path = "vendor/jack", optional = true }
 pulseaudio = { version = "0.3", optional = true }
 futures-executor = { version = "0.3", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true, features = [
@@ -185,7 +185,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 objc2 = { version = "0.6" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-jack = { path = "vendor/jack", optional = true }
+jack = { version = "0.13.5", path = "vendor/jack", optional = true }
 
 [target.'cfg(any(target_os = "ios", target_os = "tvos", target_os = "visionos"))'.dependencies]
 block2 = "0.6"

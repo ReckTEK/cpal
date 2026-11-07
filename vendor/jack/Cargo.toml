@@ -51,6 +51,7 @@ required-features = ["controller"]
 version = "2"
 
 [dependencies.jack-sys]
+version = "0.5.1"
 path = "../jack-sys"
 
 [dependencies.lazy_static]
