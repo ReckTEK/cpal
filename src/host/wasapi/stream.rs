@@ -1191,7 +1191,7 @@ pub struct RenderGaps {
 }
 
 impl RenderGaps {
-    /// The clock starts a little after the stream does; until then the two are still settling.
+    /// How long the two go on settling once the clock has started.
     const SETTLE_SECONDS: f64 = 0.05;
 
     /// True when silence has been played since the last true: half a period of it, or 2 ms if
@@ -1209,6 +1209,11 @@ impl RenderGaps {
         let time = time.as_nanos() as f64 * rate / 1e9;
         let clock = clock as f64 * rate / clock_frequency.max(1) as f64;
         let (time_origin, clock_origin) = *self.origin.get_or_insert((time, clock));
+        // The clock starts after the stream does, by the device's delay: nothing is missing yet.
+        if clock == clock_origin {
+            self.origin = Some((time, clock));
+            return false;
+        }
         let ahead = (time - time_origin) - (clock - clock_origin);
         if time - time_origin < Self::SETTLE_SECONDS * rate {
             self.level = ahead;
