@@ -800,7 +800,13 @@ fn run_output(
     .into_boxed_slice();
 
     loop {
-        match process_commands_and_await_signal(&mut run_ctxt, error_callback) {
+        let state = run_ctxt.stream.playback_state;
+        let flow = process_commands_and_await_signal(&mut run_ctxt, error_callback);
+        if run_ctxt.stream.playback_state != state {
+            // The stream's clock stands still while the stream does.
+            pace.gaps = RenderGaps::default();
+        }
+        match flow {
             ControlFlow::Break(()) => break,
             ControlFlow::Continue(false) => continue,
             ControlFlow::Continue(true) => {}
@@ -1111,19 +1117,26 @@ fn process_output(
         };
         let mut data = Data::from_parts(data, len, stream.sample_format);
         let sample_rate = stream.config.sample_rate;
-        let timestamp = output_timestamp(stream, sample_rate, clock_frequency, *frames_written)?;
-        // WASAPI has no render-side xrun signal, so it is worked out from the time since the last
-        // write and what that write left queued.
+        let (timestamp, clock) =
+            output_timestamp(stream, sample_rate, clock_frequency, *frames_written)?;
+        // WASAPI has no render-side xrun signal. A shared stream's own clock tells it; an exclusive
+        // one's runs on through a gap, so there the wake must be a whole buffer late.
         let xrun = stream.playback_state == PlaybackState::Playing
-            && pace.last_write.is_some_and(|(at, queued)| {
-                render_underran(
-                    stream.exclusive,
-                    padding,
-                    queued,
-                    timestamp.callback.saturating_duration_since(at),
+            && if stream.exclusive {
+                pace.last_write.is_some_and(|(at, queued)| {
+                    let elapsed = timestamp.callback.saturating_duration_since(at);
+                    exclusive_underran(queued, elapsed, sample_rate)
+                })
+            } else {
+                let period = stream.period_frames;
+                pace.gaps.ran_out(
+                    timestamp.callback,
+                    clock,
+                    clock_frequency,
+                    period,
                     sample_rate,
                 )
-            });
+            };
         data_callback(&mut data, &CallbackInfo { timestamp, xrun });
         pace.last_write = Some((timestamp.callback, padding + frames_available));
 
@@ -1151,28 +1164,67 @@ fn process_output(
     Ok(())
 }
 
-/// When the render loop last wrote, and how many frames were then queued.
+/// When the render loop last wrote and how many frames were then queued, and the shared-mode gaps.
 #[derive(Default)]
 struct RenderPace {
     last_write: Option<(StreamInstant, FrameCount)>,
+    gaps: RenderGaps,
 }
 
-/// True when the device must have run out between two writes: the buffer is empty now, and more
-/// time has passed than the frames queued at the last write could fill. An empty buffer alone is
-/// normal on a low-latency stream, which holds one period and is woken as it is taken. Exclusive
-/// mode has no padding to read, so there the wake must be a whole buffer late.
-pub fn render_underran(
-    exclusive: bool,
-    padding: FrameCount,
-    queued: FrameCount,
-    elapsed: Duration,
-    sample_rate: SampleRate,
-) -> bool {
-    let queued_time = Duration::from_secs_f64(f64::from(queued) / f64::from(sample_rate.max(1)));
-    if exclusive {
-        return elapsed > queued_time * 2;
+/// True when an exclusive stream must have run out between two writes: it has no padding to read,
+/// so the wake must be a whole buffer late.
+pub fn exclusive_underran(queued: FrameCount, elapsed: Duration, sample_rate: SampleRate) -> bool {
+    elapsed > Duration::from_secs_f64(f64::from(queued) / f64::from(sample_rate.max(1))) * 2
+}
+
+/// Tells when a shared-mode stream ran out, from the stream's own clock. While the stream is fed,
+/// the clock counts one frame played for each frame of time. When the engine finds the stream
+/// empty it plays silence and the clock stands still, so time gets ahead of the clock by the
+/// frames that were missing. The time between two writes cannot tell this: a callback that came
+/// late but before the engine's next pass misses nothing, and one that took too long does.
+#[derive(Default)]
+pub struct RenderGaps {
+    /// The first reading: time and clock, both in frames.
+    origin: Option<(f64, f64)>,
+    /// How far time is ahead of the clock while nothing is missing.
+    level: f64,
+}
+
+impl RenderGaps {
+    /// The clock starts a little after the stream does; until then the two are still settling.
+    const SETTLE_SECONDS: f64 = 0.05;
+
+    /// True when silence has been played since the last true: half a period of it, or 2 ms if
+    /// that is more (the clock's own jitter measures under 1 ms). `time` and `clock` are the two
+    /// values of one `IAudioClock::GetPosition` call, the clock in units of `clock_frequency`.
+    pub fn ran_out(
+        &mut self,
+        time: StreamInstant,
+        clock: u64,
+        clock_frequency: u64,
+        period: FrameCount,
+        sample_rate: SampleRate,
+    ) -> bool {
+        let rate = f64::from(sample_rate);
+        let time = time.as_nanos() as f64 * rate / 1e9;
+        let clock = clock as f64 * rate / clock_frequency.max(1) as f64;
+        let (time_origin, clock_origin) = *self.origin.get_or_insert((time, clock));
+        let ahead = (time - time_origin) - (clock - clock_origin);
+        if time - time_origin < Self::SETTLE_SECONDS * rate {
+            self.level = ahead;
+            return false;
+        }
+        let missing = ahead - self.level;
+        let least = (f64::from(period) / 2.0).max(rate / 500.0);
+        // Far behind means the clock itself jumped (the system moved the stream): start from here.
+        if missing >= least || missing <= -4.0 * f64::from(period) {
+            self.level = ahead;
+            return missing >= least;
+        }
+        // The two clocks drift apart by parts in a million: follow that, slowly.
+        self.level += missing / 32.0;
+        false
     }
-    padding == 0 && elapsed > queued_time + queued_time / 2
 }
 
 /// A low-latency stream runs at the engine's period, which other clients can hold at another value
@@ -1252,7 +1304,7 @@ fn output_timestamp(
     sample_rate: SampleRate,
     clock_frequency: u64,
     frames_written: u64,
-) -> Result<StreamTimestamp, Error> {
+) -> Result<(StreamTimestamp, u64), Error> {
     let (callback, position) = clock_position(stream)?;
     // `buffered` is the amount of audio we've already submitted that has not yet been consumed by
     // the device at this instant; it determines when the next written frame will be heard.
@@ -1263,8 +1315,9 @@ fn output_timestamp(
     let buffered = Duration::from_nanos(buffered_nanos);
 
     let playback = callback + (buffered + stream.stream_latency);
-    Ok(StreamTimestamp {
+    let timestamp = StreamTimestamp {
         callback,
         device: playback,
-    })
+    };
+    Ok((timestamp, position))
 }

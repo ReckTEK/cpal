@@ -35,7 +35,7 @@ pub use crate::host::pipewire::Host as PipeWireHost;
 /// Exclusive mode's format walk and how a render underrun is told, as plain functions.
 #[cfg(windows)]
 pub mod wasapi {
-    pub use crate::host::wasapi::{negotiate_exclusive_format, render_underran};
+    pub use crate::host::wasapi::{RenderGaps, exclusive_underran, negotiate_exclusive_format};
 }
 
 /// See [`with_pipewire_init_lock`].

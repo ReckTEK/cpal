@@ -18,7 +18,7 @@ pub use self::device::{
     unused_imports,
     reason = "re-exported for public API via platform module"
 )]
-pub use self::stream::{Stream, render_underran};
+pub use self::stream::{RenderGaps, Stream, exclusive_underran};
 use crate::{DeviceChangeCallback, DeviceWatcher, Error, ErrorKind, traits::HostTrait};
 
 mod device;
