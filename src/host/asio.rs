@@ -14,7 +14,7 @@ use crate::{
     DeviceId, Error, ErrorKind, FrameCount, SampleFormat, StreamConfig, StreamInstant,
     SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
     host::ErrorCallbackArc,
-    iter::{SupportedInputConfigs, SupportedOutputConfigs},
+    iter::{SupportedInputConfigs, SupportedLoopbackConfigs, SupportedOutputConfigs},
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 
@@ -235,6 +235,7 @@ fn require_f32(sample_format: SampleFormat) -> Result<(), Error> {
 impl DeviceTrait for Device {
     type SupportedInputConfigs = SupportedInputConfigs;
     type SupportedOutputConfigs = SupportedOutputConfigs;
+    type SupportedLoopbackConfigs = SupportedLoopbackConfigs;
     type Stream = Stream;
 
     fn description(&self) -> Result<DeviceDescription, Error> {
@@ -258,6 +259,16 @@ impl DeviceTrait for Device {
 
     fn id(&self) -> Result<DeviceId, Error> {
         Ok(DeviceId::new(crate::platform::HostId::Asio, &self.name))
+    }
+
+    fn supports_input(&self) -> bool {
+        self.info()
+            .is_ok_and(|info| info.inputs > 0 && !info.sample_rates.is_empty())
+    }
+
+    fn supports_output(&self) -> bool {
+        self.info()
+            .is_ok_and(|info| info.outputs > 0 && !info.sample_rates.is_empty())
     }
 
     fn supported_input_configs(&self) -> Result<Self::SupportedInputConfigs, Error> {

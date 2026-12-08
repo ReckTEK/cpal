@@ -6,13 +6,8 @@ use std::io::Error as IoError;
 
 use windows::Win32::Media::Audio;
 
-#[expect(
-    unused_imports,
-    reason = "re-exported for public API via platform module"
-)]
 pub use self::device::{
-    Device, Devices, SupportedInputConfigs, SupportedOutputConfigs, default_input_device,
-    default_output_device, negotiate_exclusive_format,
+    Device, Devices, default_input_device, default_output_device, negotiate_exclusive_format,
 };
 #[expect(
     unused_imports,
@@ -26,10 +21,6 @@ mod stream;
 mod watcher;
 
 /// The WASAPI host, the default windows host type.
-///
-/// Note: If you use a WASAPI output device as an input device it will
-/// transparently enable loopback mode (see
-/// https://docs.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording).
 #[derive(Debug)]
 pub struct Host;
 

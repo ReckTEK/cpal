@@ -528,9 +528,10 @@ pub(crate) fn snapshot_host<H: traits::HostTrait>(host: &H) -> Option<DeviceSnap
 ///
 /// ## Latency Considerations
 ///
-/// [`BufferSize::Default`] uses the host's default buffer size, which may be
-/// surprisingly large, leading to higher latency. If low latency is desired,
-/// [`BufferSize::Fixed`] should be used with a small value in accordance with
+/// [`BufferSize::Default`] requests no particular size: the stream runs at whatever size the
+/// host currently uses for the device, which may be a size requested earlier rather than the
+/// device's own default. It may be surprisingly large, leading to higher latency. If low
+/// latency is desired, [`BufferSize::Fixed`] should be used with a small value in accordance with
 /// the [`SupportedBufferSize`] range from [`SupportedStreamConfig`].
 ///
 /// Smaller buffer sizes reduce latency but may increase CPU usage and risk audio
@@ -683,6 +684,12 @@ pub(crate) mod iter {
     /// This is the iterator type returned by all backend implementations of
     /// [`DeviceTrait::supported_output_configs`](crate::traits::DeviceTrait::supported_output_configs).
     pub type SupportedOutputConfigs = std::vec::IntoIter<SupportedStreamConfigRange>;
+
+    /// Iterator type for supported loopback stream configurations.
+    ///
+    /// This is the iterator type returned by all backend implementations of
+    /// [`DeviceTrait::supported_output_configs`](crate::traits::DeviceTrait::supported_loopback_configs)
+    pub type SupportedLoopbackConfigs = std::vec::IntoIter<SupportedStreamConfigRange>;
 }
 
 /// Describes a single supported stream configuration, retrieved via either a
@@ -699,6 +706,23 @@ pub struct SupportedStreamConfig {
 /// A buffer of dynamically typed audio data, passed to raw stream callbacks.
 ///
 /// Raw input stream callbacks receive `&Data`, while raw output stream callbacks expect `&mut Data`.
+///
+/// # Sample layout
+///
+/// Samples are interleaved by frame: each frame contains one sample per channel,
+/// and all samples of a frame appear before those of the next frame. Interleaving
+/// does not specify which speaker or input corresponds to each channel index.
+///
+/// Use the stream's channel count ([`StreamConfig::channels`]) as the chunk size
+/// to iterate over frames in a sample slice. For example, a two-channel stream's
+/// sample slice can be split like this:
+///
+/// ```
+/// let samples = [0.1_f32, 0.2, 0.3, 0.4];
+/// let mut frames = samples.chunks_exact(2);
+/// assert_eq!(frames.next(), Some(&[0.1, 0.2][..]));
+/// assert_eq!(frames.next(), Some(&[0.3, 0.4][..]));
+/// ```
 #[derive(Debug)]
 pub struct Data {
     data: *mut (),

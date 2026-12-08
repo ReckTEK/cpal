@@ -24,6 +24,8 @@ Patches carried in the ReckTEK fork (`recktek/main`), used by Resound.
 
 ### Added
 
+- `DeviceTrait::build_loopback_stream()`, `build_loopback_stream_raw()`, `default_loopback_config`, `supported_loopback_configs`, and `supports_loopback()` for device output tapping.
+- Breaking: `DeviceTrait::SupportedLoopbackConfigs`
 - `StreamTrait::stop` ends a stream gracefully, draining buffered audio before halting (blocking up to a caller-supplied timeout). Dropping a stream still halts immediately without draining.
 - `CallbackInfo::xrun()` reports buffer over/underruns via the data callback.
 - `DeviceTrait::build_duplex_stream()`, `build_duplex_stream_raw()`, `default_duplex_config()`, and `supports_duplex()` for capture and playback from one device-level callback.
@@ -39,6 +41,7 @@ Patches carried in the ReckTEK fork (`recktek/main`), used by Resound.
 - Bump minimum Windows version to 10 (since 0.17.2).
 - Bump `audio_thread_priority` dependency to 0.36.
 - Normalized thread and client naming across all backends.
+- `DeviceTrait::build_input_stream` and `build_input_stream_raw` no longer transparently open loopback, in favour of the new loopback API.
 - `DeviceTrait` and `StreamTrait` now require `Send + Sync` as supertrait bounds.
 - `StreamTrait::play` is renamed to `start`.
 - `InputCallbackInfo`/`OutputCallbackInfo` merged into `CallbackInfo`.
@@ -51,6 +54,7 @@ Patches carried in the ReckTEK fork (`recktek/main`), used by Resound.
 - **CoreAudio**: A `None` timeout now waits indefinitely for sample rate and format changes, instead of giving up after 1 or 2 seconds.
 - **Linux**: `realtime` can now promote threads without requiring `realtime-dbus`.
 - **PipeWire**: Set `node.rate` property so that `default.clock.allowed-rates` PipeWire config works.
+- Document the interleaved sample layout in stream callbacks.
 
 ### Deprecated
 
@@ -99,6 +103,7 @@ Patches carried in the ReckTEK fork (`recktek/main`), used by Resound.
 - **WASAPI**: Fix `I64` and `F64` incorrectly reported as supported output formats.
 - **WASAPI**: Fix a memory leak when enumerating devices.
 - **WASAPI**: Streams built with the `realtime` feature no longer leak an MMCSS registration when their audio thread exits.
+- **WASAPI**: Loopback capture no longer reports an xrun on its first callback after `.start()`.
 
 ## [0.18.2] - 2026-08-16
 
