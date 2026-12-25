@@ -5,13 +5,11 @@ use std::sync::{
 
 use device::{Class, Device, Devices, init_devices};
 use stream::PwInitGuard;
-pub use stream::with_init_lock;
+pub use stream::{CycleWatch, with_init_lock};
 
-use crate::{DeviceChangeCallback, DeviceWatcher, Error, ErrorKind, traits::HostTrait};
+use crate::{DeviceChangeCallback, DeviceWatcher, Error, traits::HostTrait};
 
 mod device;
-#[cfg(all(target_os = "linux", feature = "realtime"))]
-mod rt_promote;
 mod stream;
 mod utils;
 mod watcher;
@@ -34,9 +32,7 @@ impl Host {
     pub fn new() -> Result<Self, Error> {
         let _pw = PwInitGuard::new();
         let connect_automatically = Arc::new(AtomicBool::new(true));
-        let devices = init_devices(connect_automatically.clone()).ok_or_else(|| {
-            Error::with_message(ErrorKind::HostUnavailable, "PipeWire is not available")
-        })?;
+        let devices = init_devices(connect_automatically.clone())?;
         Ok(Self {
             _pw,
             devices,

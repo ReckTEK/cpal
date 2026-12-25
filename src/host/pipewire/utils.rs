@@ -1,9 +1,17 @@
 use std::{
     path::{Path, PathBuf},
     sync::OnceLock,
+    time::Duration,
 };
 
+/// How long the server may take to answer. Everything but the sound is done by its main thread, and a device can hold that up: a server that
+/// looks at a USB camera as the session starts has been seen to answer nobody for 4 seconds. A program that takes this for a machine without
+/// PipeWire has no sound, or stays on a worse host for as long as it runs.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub const METADATA_NAME: &str = "metadata.name";
+/// Set on a filter that the session manager puts between streams and their sink.
+pub const SMART_FILTER: &str = "filter.smart";
 
 // NOTE: the icon name contains bluetooth and etc, not icon-name, but icon_name
 // I have tried to get the information, and get
@@ -24,6 +32,21 @@ pub mod default {
     pub const NAME: &str = "default";
     pub const SINK: &str = "default.audio.sink";
     pub const SOURCE: &str = "default.audio.source";
+
+    /// The name of the node in a value of the metadata, which reads `{"name":"alsa_output.usb"}`.
+    pub fn node_name(value: &str) -> Option<String> {
+        let (_, rest) = value.split_once("\"name\"")?;
+        let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+        let mut letters = rest.strip_prefix('"')?.chars();
+        let mut name = String::new();
+        loop {
+            match letters.next()? {
+                '"' => return Some(name),
+                '\\' => name.push(letters.next()?),
+                letter => name.push(letter),
+            }
+        }
+    }
 }
 
 pub mod audio {
@@ -77,4 +100,26 @@ pub fn find_socket_path() -> Option<&'static PathBuf> {
             socket_in(Path::new("/run/pipewire"))
         })
         .as_ref()
+}
+
+#[cfg(test)]
+mod test {
+    use super::default::node_name;
+
+    #[test]
+    fn the_default_metadata_name_a_node() {
+        assert_eq!(
+            node_name(r#"{"name":"alsa_output.pci-0000_00_1f.3"}"#).as_deref(),
+            Some("alsa_output.pci-0000_00_1f.3")
+        );
+        assert_eq!(
+            node_name(r#"{ "name" : "a \"b\" \\ c" }"#).as_deref(),
+            Some(r#"a "b" \ c"#)
+        );
+        // Without a colon, as PipeWire's own notation allows it.
+        assert_eq!(node_name(r#"{ "name" "sink" }"#).as_deref(), Some("sink"));
+        for nothing in ["", "{}", r#"{"name":}"#, r#"{"name":"cut"#, r#"{"name":3}"#] {
+            assert_eq!(node_name(nothing), None, "{nothing}");
+        }
+    }
 }

@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     hash::{Hash, Hasher},
     rc::Rc,
@@ -39,7 +39,7 @@ use crate::{
                 PwInitGuard, SUPPORTED_FORMATS, StreamCommand, StreamData, watch_default_device,
                 watch_target_node,
             },
-            utils::{DEVICE_ICON_NAME, METADATA_NAME, audio, clock, default},
+            utils::{ANSWER_TIMEOUT, DEVICE_ICON_NAME, METADATA_NAME, audio, clock, default},
         },
     },
     iter::{SupportedInputConfigs, SupportedLoopbackConfigs, SupportedOutputConfigs},
@@ -171,7 +171,7 @@ impl Device {
             properties.insert(*pw::keys::TARGET_OBJECT, self.object_serial.to_string());
         }
         // Left to it, the session manager moves a stream on the default to a new default in one step, heard as a click. The stream's owner is told of the change
-        // and moves the sound itself, with a fade.
+        // and moves the sound itself, with a fade. These two are not enough for every session manager: see `connect_output`.
         if matches!(self.class, Class::DefaultOutput | Class::DefaultSink)
             && matches!(direction, DeviceDirection::Output)
         {
@@ -179,12 +179,10 @@ impl Device {
             properties.insert("node.dont-reconnect", "true");
         }
 
-        // Group input and output nodes so PipeWire schedules them in the same quantum,
-        // preventing phase drift between simultaneous input/output streams.
-        properties.insert(
-            *pw::keys::NODE_GROUP,
-            format!("cpal_pw_node_{}", std::process::id()),
-        );
+        // No `node.group`. PipeWire runs a stream as soon as another one of its group runs, linked to a device or not, so with
+        // one group for the process all that a new stream played until the session manager had linked it went nowhere: its
+        // fade in and more. It also made every stream run at the shortest period any of them asked for. Streams on different
+        // devices therefore have different clocks, as on every other host.
 
         properties.insert(*pw::keys::NODE_RATE, format!("1/{}", config.sample_rate));
 
@@ -429,8 +427,9 @@ impl DeviceTrait for Device {
 
                 let StreamData {
                     mainloop,
-                    listener,
+                    // Before the listeners, so that on every way out they go first.
                     stream,
+                    listener,
                     context,
                     core,
                     core_monitor,
@@ -627,8 +626,9 @@ impl DeviceTrait for Device {
 
                 let StreamData {
                     mainloop,
-                    listener,
+                    // Before the listeners, so that on every way out they go first.
                     stream,
+                    listener,
                     context,
                     core,
                     core_monitor,
@@ -830,26 +830,30 @@ fn remote_props() -> Option<PropertiesBox> {
     Some(props)
 }
 
-// Enumeration does not take a configurable timeout.
-const ENUMERATION_TIMEOUT: Duration = Duration::from_secs(2);
+fn unavailable(why: &'static str) -> Error {
+    Error::with_message(ErrorKind::HostUnavailable, why)
+}
 
-pub fn init_devices(connect_automatically: Arc<AtomicBool>) -> Option<Vec<Device>> {
+pub fn init_devices(connect_automatically: Arc<AtomicBool>) -> Result<Vec<Device>, Error> {
+    let no_connection = |_: pw::Error| unavailable("PipeWire is not available");
     let _pw = PwInitGuard::new();
-    let mainloop = MainLoopRc::new(None).ok()?;
-    let context = ContextRc::new(&mainloop, None).ok()?;
-    let core = context.connect_rc(remote_props()).ok()?;
-    let registry = core.get_registry_rc().ok()?;
+    let mainloop = MainLoopRc::new(None).map_err(no_connection)?;
+    let context = ContextRc::new(&mainloop, None).map_err(no_connection)?;
+    let core = context.connect_rc(remote_props()).map_err(no_connection)?;
+    let registry = core.get_registry_rc().map_err(no_connection)?;
 
     // Discovered hardware nodes collected during enumeration.
     let discovered: Rc<RefCell<Vec<(Device, NodeOverrides)>>> = Rc::new(RefCell::new(vec![]));
     let requests = Rc::new(RefCell::new(vec![]));
     let settings = Rc::new(RefCell::new(Settings::default()));
     let loop_clone = mainloop.clone();
+    // Why there are none, should none be found.
+    let why = Rc::new(Cell::new("PipeWire has no devices"));
 
     // Trigger the sync event. The server's answer won't be processed until we start the main loop,
     // so we can safely do this before setting up a callback. This lets us avoid using a Cell.
     let pending_events: Rc<RefCell<Vec<AsyncSeq>>> = Rc::new(RefCell::new(vec![]));
-    let pending = core.sync(0).ok()?;
+    let pending = core.sync(0).map_err(no_connection)?;
 
     pending_events.borrow_mut().push(pending);
 
@@ -870,6 +874,16 @@ pub fn init_devices(connect_automatically: Arc<AtomicBool>) -> Option<Vec<Device
                     return;
                 }
                 loop_clone.quit();
+            }
+        })
+        .error({
+            let (why, quit) = (why.clone(), mainloop.clone());
+            move |id, _seq, _result, _message| {
+                // An error of the core itself is the end of the connection: nothing more will come.
+                if id == PW_ID_CORE {
+                    why.set("PipeWire has closed the connection");
+                    quit.quit();
+                }
             }
         })
         .register();
@@ -1116,26 +1130,22 @@ pub fn init_devices(connect_automatically: Arc<AtomicBool>) -> Option<Vec<Device
         .register();
 
     // Guard against PipeWire daemons that accept a connection but never send `done` events.
-    let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
-    let (timeout_tx, timeout_rx) = pw::channel::channel::<()>();
-    let loop_quit = mainloop.clone();
-    let _timeout_watcher = timeout_rx.attach(mainloop.loop_(), move |_| {
-        loop_quit.quit();
-    });
-    thread::spawn(move || {
-        if cancel_rx.recv_timeout(ENUMERATION_TIMEOUT).is_err() {
-            let _ = timeout_tx.send(());
+    let limit = mainloop.loop_().add_timer({
+        let (why, quit) = (why.clone(), mainloop.clone());
+        move |_| {
+            why.set("PipeWire does not answer");
+            quit.quit();
         }
     });
+    let _ = limit.update_timer(Some(ANSWER_TIMEOUT), None).into_result();
 
     mainloop.run();
-    let _ = cancel_tx.send(());
 
     // If PipeWire connected but discovered no real audio nodes, it cannot route any streams. Treat
     // this as unavailable so the caller can fall back to PulseAudio or ALSA. The watcher has its
     // own connection, so an empty graph still reports the last device leaving.
     if discovered.borrow().is_empty() {
-        return None;
+        return Err(unavailable(why.get()));
     }
 
     let settings = settings.take();
@@ -1173,7 +1183,7 @@ pub fn init_devices(connect_automatically: Arc<AtomicBool>) -> Option<Vec<Device
             }),
     );
 
-    Some(devices)
+    Ok(devices)
 }
 
 fn parse_allow_rates(list: &str) -> Option<Vec<SampleRate>> {

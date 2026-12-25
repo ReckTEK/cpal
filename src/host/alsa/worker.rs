@@ -21,7 +21,8 @@ pub(super) fn input_stream_worker(
     error_callback: &mut ErrorCallback,
     timeout: Option<Duration>,
 ) {
-    #[cfg(feature = "realtime")]
+    // On Linux the thread has asked before this.
+    #[cfg(all(not(target_os = "linux"), feature = "realtime"))]
     if stream.is_rt_eligible() {
         let period_frames = u32::try_from(stream.period_size).unwrap_or(0);
         if let Err(err) = audio_thread_priority::promote_current_thread_to_real_time(
@@ -75,7 +76,8 @@ pub(super) fn output_stream_worker(
     error_callback: &mut ErrorCallback,
     timeout: Option<Duration>,
 ) {
-    #[cfg(feature = "realtime")]
+    // On Linux the thread has asked before this.
+    #[cfg(all(not(target_os = "linux"), feature = "realtime"))]
     if stream.is_rt_eligible() {
         let period_frames = u32::try_from(stream.period_size).unwrap_or(0);
         if let Err(err) = audio_thread_priority::promote_current_thread_to_real_time(

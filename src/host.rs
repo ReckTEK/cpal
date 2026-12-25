@@ -62,6 +62,9 @@ pub(crate) mod jack;
 ))]
 pub(crate) mod pipewire;
 
+#[cfg(all(target_os = "linux", feature = "realtime"))]
+pub(crate) mod realtime;
+
 #[cfg(all(
     any(
         target_os = "linux",

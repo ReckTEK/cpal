@@ -68,8 +68,8 @@ The `audioworklet` backend additionally requires `-Zbuild-std` with atomics supp
 | `jack` | Linux, BSD, macOS, Windows | JACK Audio Connection Kit backend for pro-audio routing and inter-application connectivity. Requires `libjack-jackd2-dev` (Debian/Ubuntu) or `jack-devel` (Fedora). |
 | `pipewire` | Linux, BSD | PipeWire media server backend. Requires `libpipewire-0.3-dev` (Debian/Ubuntu) or `pipewire-devel` (Fedora). |
 | `pulseaudio` | Linux, BSD | PulseAudio sound server backend. Requires `libpulse-dev` (Debian/Ubuntu) or `pulseaudio-libs-devel` (Fedora). |
-| `realtime` | Android, Linux, Windows | Raises the audio callback thread to real-time or high-priority scheduling for lower latency. On Linux, requires `CAP_SYS_NICE`, root, or an `rtprio` limit granted via `limits.conf` or systemd, unless `realtime-dbus` is also enabled. |
-| `realtime-dbus` | Linux | Uses `rtkit` via D-Bus for RT scheduling on Linux desktop systems. Implies `realtime` on all platforms. Requires `libdbus-1-dev` on Linux. |
+| `realtime` | Android, Linux, Windows | Raises the audio callback thread to real-time or high-priority scheduling for lower latency. On Linux it asks the kernel, then `rtkit`, then the desktop portal, and needs no library and no configuration on a desktop. |
+| `realtime-dbus` | Linux | Not needed in this fork, whose `realtime` asks `rtkit` itself. Implies `realtime` on all platforms. Requires `libdbus-1-dev` on Linux. |
 | `wasm-bindgen` | WebAssembly (`wasm32-unknown-emscripten`, `wasm32-unknown-unknown`) | Web Audio API backend for browser-based audio; required for any WebAssembly audio support. See the `webaudio` example. |
 
 See the [beep example](examples/beep.rs) for selecting the backend at runtime.
@@ -134,9 +134,9 @@ The native `pipewire` cpal feature is less susceptible to it, but if you must us
 
 RT promotion is only attempted for a whitelist of PCM types: direct hardware PCMs (`hw:`) and pure format-conversion plugins (linear, A-law, mu-law, ADPCM, float, IEC 958).
 
-`RealtimeDenied` is emitted on the error callback only when promotion is attempted but fails, which happens when the process lacks the resource limits to acquire `SCHED_FIFO`. While RT priority is desirable for low latency, the stream will continue to play at the default scheduling priority.
+`RealtimeDenied` is emitted on the error callback when the device is not eligible, or when the kernel, `rtkit` and the desktop portal all refuse; its message has their answers. While RT priority is desirable for low latency, the stream will continue to play at the default scheduling priority.
 
-On Linux, `realtime` alone promotes via `SCHED_FIFO` directly, requiring `CAP_SYS_NICE`, root, or an `rtprio` limit granted in `limits.conf` (e.g. `@audio - rtprio 95`) or systemd's `LimitRTPRIO`. Use `realtime-dbus` instead to have `rtkit` arrange this over D-Bus, without manual configuration.
+On Linux, `realtime` asks the kernel first, which agrees for `CAP_SYS_NICE`, root, or an `rtprio` limit granted in `limits.conf` (e.g. `@audio - rtprio 95`) or systemd's `LimitRTPRIO`, and then `rtkit`, which most desktops have. Either way the kernel then ends a process whose real-time thread computes for 200 ms without a sleep.
 
 Independently of RT scheduling, some systems need the user added to the `audio` group for ALSA device access via `udev` (`usermod -aG audio "$USER"`, then re-login).
 

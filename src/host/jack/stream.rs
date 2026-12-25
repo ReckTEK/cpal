@@ -4,6 +4,8 @@ use std::sync::{
 };
 
 use super::JACK_SAMPLE_FORMAT;
+#[cfg(all(target_os = "linux", feature = "realtime"))]
+use crate::host::realtime::{LIBRARY_RAISES, Raiser};
 use crate::{
     CallbackInfo, ChannelCount, Data, DuplexCallbackInfo, Error, ErrorKind, FrameCount, ResultExt,
     Sample, SampleRate, StreamInstant, StreamTimestamp,
@@ -300,7 +302,10 @@ struct LocalProcessHandler {
     error_callback: ErrorCallbackArc,
     playback_delay_nanos: Arc<AtomicU64>,
     oversized_reported: bool,
-    #[cfg(feature = "realtime")]
+    /// JACK raises its threads where the server runs in real time; elsewhere we ask.
+    #[cfg(all(target_os = "linux", feature = "realtime"))]
+    raiser: Raiser,
+    #[cfg(all(not(target_os = "linux"), feature = "realtime"))]
     rt_checked: bool,
 }
 
@@ -330,10 +335,12 @@ impl LocalProcessHandler {
             temp_output_buffer,
             playback_state,
             pending_xrun,
+            #[cfg(all(target_os = "linux", feature = "realtime"))]
+            raiser: Raiser::new(error_callback.clone(), LIBRARY_RAISES),
             error_callback,
             playback_delay_nanos,
             oversized_reported: false,
-            #[cfg(feature = "realtime")]
+            #[cfg(all(not(target_os = "linux"), feature = "realtime"))]
             rt_checked: false,
         }
     }
@@ -404,6 +411,9 @@ impl jack::ProcessHandler for LocalProcessHandler {
         client: &jack::Client,
         process_scope: &jack::ProcessScope,
     ) -> jack::Control {
+        #[cfg(all(target_os = "linux", feature = "realtime"))]
+        self.raiser.request();
+
         if StreamState::load(&self.playback_state, Ordering::Relaxed) != StreamState::Playing {
             // JACK does not zero-fill output port buffers before calling the process handler
             for port in &mut self.out_ports {
@@ -412,15 +422,10 @@ impl jack::ProcessHandler for LocalProcessHandler {
             return jack::Control::Continue;
         }
 
-        #[cfg(feature = "realtime")]
+        #[cfg(all(not(target_os = "linux"), feature = "realtime"))]
         {
             if !self.rt_checked {
-                #[cfg(any(
-                    target_os = "linux",
-                    target_os = "dragonfly",
-                    target_os = "freebsd",
-                    target_os = "netbsd",
-                ))]
+                #[cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd",))]
                 let denied = {
                     let sched = unsafe { libc::sched_getscheduler(0) };
                     sched != libc::SCHED_FIFO && sched != libc::SCHED_RR

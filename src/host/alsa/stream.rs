@@ -98,7 +98,14 @@ impl Stream {
         let thread = thread::Builder::new()
             .name("cpal_alsa_in".to_owned())
             .spawn(move || {
+                // Asked while the stream is being handed over, so that playing does not wait for it.
+                #[cfg(all(target_os = "linux", feature = "realtime"))]
+                let raised = raise_worker(stream.is_rt_eligible());
                 waiter.wait();
+                #[cfg(all(target_os = "linux", feature = "realtime"))]
+                if let Err(refusal) = raised {
+                    error_callback(refusal);
+                }
                 input_stream_worker(
                     rx_thread,
                     &stream,
@@ -146,7 +153,14 @@ impl Stream {
         let thread = thread::Builder::new()
             .name("cpal_alsa_out".to_owned())
             .spawn(move || {
+                // Asked while the stream is being handed over, so that playing does not wait for it.
+                #[cfg(all(target_os = "linux", feature = "realtime"))]
+                let raised = raise_worker(stream.is_rt_eligible());
                 waiter.wait();
+                #[cfg(all(target_os = "linux", feature = "realtime"))]
+                if let Err(refusal) = raised {
+                    error_callback(refusal);
+                }
                 output_stream_worker(
                     rx_thread,
                     &stream,
@@ -194,7 +208,14 @@ impl Stream {
         let thread = thread::Builder::new()
             .name("cpal_alsa_dup".to_owned())
             .spawn(move || {
+                // Asked while the stream is being handed over, so that playing does not wait for it.
+                #[cfg(all(target_os = "linux", feature = "realtime"))]
+                let raised = raise_worker(stream.is_rt_eligible());
                 waiter.wait();
+                #[cfg(all(target_os = "linux", feature = "realtime"))]
+                if let Err(refusal) = raised {
+                    error_callback(refusal);
+                }
                 duplex_stream_worker(
                     rx_thread,
                     &stream,
@@ -777,6 +798,21 @@ impl DuplexStreamInner {
     #[cfg(feature = "realtime")]
     pub(super) fn is_rt_eligible(&self) -> bool {
         pcm_is_rt_eligible(&self.capture.handle) && pcm_is_rt_eligible(&self.playback.handle)
+    }
+}
+
+/// Raises the calling worker to real-time priority, if its device is one that a real-time thread may wait for.
+#[cfg(all(target_os = "linux", feature = "realtime"))]
+fn raise_worker(eligible: bool) -> Result<(), Error> {
+    use crate::host::realtime::{current_thread, raise};
+
+    if eligible {
+        raise(current_thread())
+    } else {
+        Err(Error::with_message(
+            ErrorKind::RealtimeDenied,
+            "a sound thread has no real-time priority (its ALSA device goes through a plugin that may never sleep, or may wait for a sound server)",
+        ))
     }
 }
 

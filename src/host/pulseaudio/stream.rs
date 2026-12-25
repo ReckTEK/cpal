@@ -15,6 +15,8 @@ use futures_executor::block_on;
 use futures_util::FutureExt as _;
 use pulseaudio::{AsPlaybackSource, protocol};
 
+#[cfg(all(target_os = "linux", feature = "realtime"))]
+use crate::host::realtime::Raiser;
 use crate::{
     CallbackInfo, Data, Error, ErrorKind, FrameCount, SampleFormat, StreamInstant, StreamTimestamp,
     host::{ErrorCallbackArc, emit_error, latch::Latch, wait_for_drain},
@@ -241,8 +243,18 @@ impl Stream {
         let fill_usec = Arc::new(AtomicU64::new(0));
         let fill_usec_clone = fill_usec.clone();
 
+        // Share the error callback between the threads that can surface errors to the user: the
+        // worker, the latency thread and the one that asks for a real-time priority.
+        let error_callback: ErrorCallbackArc = Arc::new(Mutex::new(error_callback));
+        // The callback runs on the client's own thread, which nobody else raises.
+        #[cfg(all(target_os = "linux", feature = "realtime"))]
+        let raiser = Raiser::new(error_callback.clone(), Duration::ZERO);
+
         // Wrap the write callback to match the pulseaudio signature.
         let callback = move |buf: &mut [u8]| {
+            #[cfg(all(target_os = "linux", feature = "realtime"))]
+            raiser.request();
+
             // Preemptively fill the buffer with silence in case the user
             // callback doesn't fill it completely (cpal's API doesn't allow
             // short writes).
@@ -309,10 +321,6 @@ impl Stream {
 
         let stream = block_on(client.create_playback_stream(params, callback.as_playback_source()))
             .map_err(Error::from)?;
-
-        // Share the error callback between the worker and latency threads so
-        // both can surface errors to the user.
-        let error_callback: ErrorCallbackArc = Arc::new(Mutex::new(error_callback));
 
         // Spawn a thread to drive the stream future. It will exit automatically
         // when the stream is stopped by the user.
@@ -401,7 +409,7 @@ impl Stream {
         client: pulseaudio::Client,
         params: protocol::RecordStreamParams,
         mut data_callback: D,
-        mut error_callback: E,
+        error_callback: E,
     ) -> Result<Self, Error>
     where
         D: FnMut(&Data, &CallbackInfo) + Send + 'static,
@@ -428,7 +436,15 @@ impl Stream {
         let handle = LatencyHandle::new();
         let update_callback = handle.update.clone();
 
+        let error_callback: ErrorCallbackArc = Arc::new(Mutex::new(error_callback));
+        // The callback runs on the client's own thread, which nobody else raises.
+        #[cfg(all(target_os = "linux", feature = "realtime"))]
+        let raiser = Raiser::new(error_callback.clone(), Duration::ZERO);
+
         let callback = move |buf: &[u8]| {
+            #[cfg(all(target_os = "linux", feature = "realtime"))]
+            raiser.request();
+
             let elapsed = Instant::now().saturating_duration_since(start);
             let elapsed_usec = elapsed.as_micros() as u64;
 
@@ -504,7 +520,7 @@ impl Stream {
                 let timing_info = match block_on(stream_clone.timing_info()) {
                     Ok(timing_info) => timing_info,
                     Err(e) => {
-                        error_callback(Error::from(e));
+                        emit_error(&error_callback, Error::from(e));
                         break;
                     }
                 };

@@ -38,6 +38,26 @@ pub mod wasapi {
     pub use crate::host::wasapi::{RenderGaps, exclusive_underran, negotiate_exclusive_format};
 }
 
+/// How a PipeWire stream tells that it missed cycles, as a plain type.
+#[cfg(all(
+    any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+    ),
+    feature = "pipewire",
+))]
+pub mod pipewire {
+    pub use crate::host::pipewire::CycleWatch;
+}
+
+/// Real-time priority for the threads of this process: asking for it, seeing who has it, and stepping down.
+#[cfg(all(target_os = "linux", feature = "realtime"))]
+pub mod realtime {
+    pub use crate::host::realtime::{Service, ask, current_thread, is_real_time, raise, step_down};
+}
+
 /// See [`with_pipewire_init_lock`].
 #[cfg(all(
     any(

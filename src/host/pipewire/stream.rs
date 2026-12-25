@@ -1,5 +1,7 @@
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -15,6 +17,7 @@ use pipewire::{
     core::{CoreRc, Listener as CoreListener, PW_ID_CORE},
     main_loop::MainLoopRc,
     metadata::{Metadata, MetadataListener},
+    node::Node,
     properties::PropertiesBox,
     registry::{Listener as RegistryListener, RegistryRc},
     spa::{
@@ -25,18 +28,18 @@ use pipewire::{
             format_utils,
         },
         pod::{Object, Pod, Value, serialize::PodSerializer},
-        sys::{SPA_IO_Clock, spa_io_clock},
         utils::{Direction, SpaTypes},
     },
     stream::{StreamFlags, StreamListener, StreamRc, StreamState, Time},
     types::ObjectType,
 };
 
+use super::utils::{ANSWER_TIMEOUT, METADATA_NAME, SMART_FILTER, audio, default};
 #[cfg(all(target_os = "linux", feature = "realtime"))]
-use super::rt_promote::RtPromoter;
+use crate::host::realtime::{LIBRARY_RAISES, Raiser};
 use crate::{
-    CallbackInfo, Data, Error, ErrorKind, FrameCount, SampleFormat, StreamConfig, StreamInstant,
-    StreamTimestamp,
+    CallbackInfo, ChannelCount, Data, Error, ErrorKind, FrameCount, SampleFormat, SampleRate,
+    StreamConfig, StreamInstant, StreamTimestamp,
     host::{
         ErrorCallbackArc, Notify, emit_error, equilibrium::fill_equilibrium, frames_to_duration,
         latch::Latch, try_emit_error,
@@ -295,47 +298,183 @@ impl From<SampleFormat> for AudioFormat {
     }
 }
 
-pub struct UserData<D> {
+/// Tells from the driver's clock when the graph went round without a stream. Each cycle moves that clock on by the cycle's
+/// own length, so a step longer than the last cycle means cycles in between that never reached the stream: a dropout.
+#[derive(Clone, Debug, Default)]
+pub struct CycleWatch {
+    /// Where the clock stood at the last callback, and the length of that cycle.
+    last: Option<(u64, u64)>,
+}
+
+impl CycleWatch {
+    /// One callback at `ticks` on the driver's clock, in a cycle of `length` ticks. True when cycles went by since the
+    /// last one.
+    pub fn missed(&mut self, ticks: u64, length: u64) -> bool {
+        let Some((then, its_length)) = self.last else {
+            self.last = Some((ticks, length));
+            return false;
+        };
+        if ticks == then {
+            // Asked twice in one cycle: together they are its length.
+            self.last = Some((then, its_length + length));
+            return false;
+        }
+        self.last = Some((ticks, length));
+        // Half a cycle of room, for a stream at another rate, whose cycles differ by a frame or two. A clock that went
+        // back is another clock.
+        ticks > then && its_length > 0 && ticks - then > its_length + its_length / 2
+    }
+
+    /// The stream was stopped: the clock goes on without it, and that is no dropout.
+    pub fn restart(&mut self) {
+        self.last = None;
+    }
+}
+
+/// What the main loop tells the sound thread.
+#[derive(Default)]
+struct Signals {
+    /// The format is agreed on, and it is the one asked for.
+    agreed: AtomicBool,
+    /// The stream has stopped or started since the last callback.
+    interrupted: AtomicBool,
+}
+
+/// What the sound thread works with.
+///
+/// PipeWire calls `process` on a real-time thread of its own and everything else on the main loop, both at once. So each
+/// has a listener to itself, and nobody but `process` touches what is in here.
+pub struct SoundSide<D> {
     data_callback: D,
     error_callback: ErrorCallbackArc,
     sample_format: SampleFormat,
-    format: AudioInfoRaw,
+    channels: ChannelCount,
+    rate: SampleRate,
     last_quantum: Arc<AtomicU32>,
     start: Instant,
     draining: Arc<AtomicBool>,
+    pending_device_changed: Arc<AtomicBool>,
+    signals: Arc<Signals>,
+    cycles: CycleWatch,
+    #[cfg(all(target_os = "linux", feature = "realtime"))]
+    raiser: Raiser,
+}
+
+impl<D> SoundSide<D> {
+    /// The part of every callback that comes first. False while there is no format to work with.
+    fn begin(&mut self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "realtime"))]
+        self.raiser.request();
+
+        if self.pending_device_changed.load(Ordering::Relaxed)
+            && try_emit_error(
+                &self.error_callback,
+                Error::with_message(ErrorKind::DeviceChanged, "Default device changed"),
+            )
+            .is_ok()
+        {
+            self.pending_device_changed.store(false, Ordering::Relaxed);
+        }
+        self.signals.agreed.load(Ordering::Acquire)
+    }
+
+    /// Whether the graph went round without this stream before this callback, which is for `frames` frames.
+    fn missed_cycles(&mut self, time: Option<&Time>, frames: usize) -> bool {
+        if self.signals.interrupted.swap(false, Ordering::Relaxed) {
+            self.cycles.restart();
+        }
+        let Some(time) = time else {
+            return false;
+        };
+        // Ticks are frames of the driver's clock, which may run at another rate.
+        let length = frames as u64 * u64::from(time.rate().denom) / u64::from(self.rate.max(1));
+        self.cycles.missed(time.ticks(), length)
+    }
+}
+
+/// Marks what goes to the sound thread, and has the compiler check that it may.
+fn for_the_sound_thread<T: Send>(side: T) -> T {
+    side
+}
+
+/// What the main loop's callbacks work with.
+pub struct ControlSide {
+    error_callback: ErrorCallbackArc,
+    sample_format: SampleFormat,
+    channels: ChannelCount,
+    rate: SampleRate,
+    format: AudioInfoRaw,
     is_default_device: bool,
     has_connected: bool,
     invalidated: Arc<AtomicBool>,
-    pending_device_changed: Arc<AtomicBool>,
-    spa_io_clock: *const spa_io_clock,
-    xrun_recovering: bool,
-    #[cfg(feature = "realtime")]
-    rt_promoted_frames: FrameCount,
-    #[cfg(all(target_os = "linux", feature = "realtime"))]
-    rt_promoter: Option<RtPromoter>,
+    signals: Arc<Signals>,
 }
 
-impl<D> UserData<D> {
-    #[cfg(feature = "realtime")]
-    fn promote_realtime(&mut self, frames: FrameCount) {
-        // Set regardless of success, so a failed promotion isn't retried until the quantum grows.
-        self.rt_promoted_frames = frames;
-
-        #[cfg(target_os = "linux")]
-        if let Some(promoter) = &self.rt_promoter {
-            promoter.request(frames);
+impl ControlSide {
+    /// Ends the stream with an error, unless it has ended already.
+    fn fail(&self, stream: &pw::stream::Stream, kind: ErrorKind, message: String) {
+        if self.invalidated.swap(true, Ordering::Relaxed) {
+            return;
         }
+        emit_error(&self.error_callback, Error::with_message(kind, message));
+        if let Err(e) = stream.set_active(false) {
+            emit_error(
+                &self.error_callback,
+                Error::with_message(
+                    ErrorKind::StreamInvalidated,
+                    format!("Failed to stop stream: {e}"),
+                ),
+            );
+        }
+    }
 
-        #[cfg(not(target_os = "linux"))]
-        // Currently a no-op outside Linux; kept in case audio_thread_priority adds a real backend.
-        if let Err(e) =
-            audio_thread_priority::promote_current_thread_to_real_time(frames, self.format.rate())
-        {
-            let _ = try_emit_error(&self.error_callback, Error::from(e));
+    fn param_changed(&mut self, stream: &pw::stream::Stream, id: u32, param: Option<&Pod>) {
+        let Some(param) = param else {
+            return;
+        };
+        if id != ParamType::Format.as_raw() {
+            return;
+        }
+        let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
+            return;
+        };
+        // only accept raw audio
+        if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
+            return;
+        }
+        // The format can come out other than what was asked for, so it is checked before anything uses it.
+        if let Err(e) = self.format.parse(param) {
+            self.signals.agreed.store(false, Ordering::Release);
+            self.fail(
+                stream,
+                ErrorKind::StreamInvalidated,
+                format!("Failed to parse negotiated audio format: {e}"),
+            );
+            return;
+        }
+        let (channels, rate) = (u32::from(self.channels), self.rate);
+        let (got_channels, got_rate) = (self.format.channels(), self.format.rate());
+        let same_format = self.format.format() == AudioFormat::from(self.sample_format);
+        let agreed = got_channels == channels && got_rate == rate && same_format;
+        self.signals.agreed.store(agreed, Ordering::Release);
+        if !agreed {
+            let fmt_note = if same_format {
+                ""
+            } else {
+                "; sample format differs"
+            };
+            self.fail(
+                stream,
+                ErrorKind::UnsupportedConfig,
+                format!(
+                    "Negotiated format mismatch: expected {channels} channels at {rate} Hz, got {got_channels} channels at {got_rate} Hz{fmt_note}"
+                ),
+            );
         }
     }
 
     fn state_changed(&mut self, new: StreamState) {
+        self.signals.interrupted.store(true, Ordering::Relaxed);
         match new {
             StreamState::Streaming => self.has_connected = true,
             StreamState::Unconnected => {
@@ -361,20 +500,6 @@ impl<D> UserData<D> {
             StreamState::Paused | StreamState::Connecting => {}
         }
     }
-
-    fn check_xrun(&mut self) -> bool {
-        if self.spa_io_clock.is_null() {
-            return false;
-        }
-        // spa/node/io.h; not present in bindgen output on all libspa versions.
-        const SPA_IO_CLOCK_FLAG_XRUN_RECOVER: u32 = 1 << 1;
-        // io_changed and process run on the same thread.
-        let flags = unsafe { (*self.spa_io_clock).flags };
-        let recovering = flags & SPA_IO_CLOCK_FLAG_XRUN_RECOVER != 0;
-        let xrun = recovering && !self.xrun_recovering;
-        self.xrun_recovering = recovering;
-        xrun
-    }
 }
 
 /// Returns a hardware timestamp for the current graph cycle, or `None` if
@@ -388,26 +513,17 @@ fn pw_stream_time(stream: &pw::stream::Stream) -> Option<Time> {
     Some(t)
 }
 
-impl<D> UserData<D>
+impl<D> SoundSide<D>
 where
     D: FnMut(&Data, &CallbackInfo) + Send + 'static,
 {
-    fn publish_data_in(
-        &mut self,
-        stream: &pw::stream::Stream,
-        frames: usize,
-        data: &Data,
-        xrun: bool,
-    ) {
+    fn publish_data_in(&mut self, stream: &pw::stream::Stream, frames: usize, data: &Data) {
         self.last_quantum.store(frames as u32, Ordering::Relaxed);
-
-        #[cfg(feature = "realtime")]
-        if frames as u32 > self.rt_promoted_frames {
-            self.promote_realtime(frames as FrameCount);
-        }
+        let time = pw_stream_time(stream);
+        let xrun = self.missed_cycles(time.as_ref(), frames);
 
         if !self.draining.load(Ordering::Relaxed) {
-            let (callback, capture) = match pw_stream_time(stream) {
+            let (callback, capture) = match time {
                 Some(t) => {
                     // `pw_stream_time` guarantees `now > 0` and `denom != 0`.
                     let now = t.now() as u64;
@@ -422,7 +538,7 @@ where
                     let cb = monotonic_stream_instant()
                         .unwrap_or_else(|| stream_instant_from_start(self.start));
                     let capture = cb
-                        .checked_sub(frames_to_duration(frames as FrameCount, self.format.rate()))
+                        .checked_sub(frames_to_duration(frames as FrameCount, self.rate))
                         .unwrap_or(StreamInstant::ZERO);
                     (cb, capture)
                 }
@@ -436,26 +552,17 @@ where
     }
 }
 
-impl<D> UserData<D>
+impl<D> SoundSide<D>
 where
     D: FnMut(&mut Data, &CallbackInfo) + Send + 'static,
 {
-    fn publish_data_out(
-        &mut self,
-        stream: &pw::stream::Stream,
-        frames: usize,
-        data: &mut Data,
-        xrun: bool,
-    ) {
+    fn publish_data_out(&mut self, stream: &pw::stream::Stream, frames: usize, data: &mut Data) {
         self.last_quantum.store(frames as u32, Ordering::Relaxed);
-
-        #[cfg(feature = "realtime")]
-        if frames as u32 > self.rt_promoted_frames {
-            self.promote_realtime(frames as FrameCount);
-        }
+        let time = pw_stream_time(stream);
+        let xrun = self.missed_cycles(time.as_ref(), frames);
 
         if !self.draining.load(Ordering::Relaxed) {
-            let (callback, playback) = match pw_stream_time(stream) {
+            let (callback, playback) = match time {
                 Some(t) => {
                     // `pw_stream_time` guarantees `now > 0` and `denom != 0`.
                     let now = t.now() as u64;
@@ -469,7 +576,7 @@ where
                 None => {
                     let cb = monotonic_stream_instant()
                         .unwrap_or_else(|| stream_instant_from_start(self.start));
-                    let pl = cb + frames_to_duration(frames as FrameCount, self.format.rate());
+                    let pl = cb + frames_to_duration(frames as FrameCount, self.rate);
                     (cb, pl)
                 }
             };
@@ -482,9 +589,15 @@ where
     }
 }
 
+/// Both listeners of a stream. The sound thread's is added first: PipeWire takes `process` from the first that has one.
+pub struct Listeners<D> {
+    _sound: StreamListener<SoundSide<D>>,
+    _control: StreamListener<ControlSide>,
+}
+
 pub struct StreamData<D> {
     pub mainloop: MainLoopRc,
-    pub listener: StreamListener<UserData<D>>,
+    pub listener: Listeners<D>,
     pub stream: StreamRc,
     pub context: ContextRc,
     pub core: CoreRc,
@@ -523,6 +636,118 @@ fn remote_props() -> Option<PropertiesBox> {
     let mut props = PropertiesBox::new();
     props.insert(*pw::keys::REMOTE_NAME, socket.to_string_lossy().as_ref());
     Some(props)
+}
+
+/// Waits until the server has done everything asked of it so far. False when the connection is gone, or the server takes too long.
+fn round_trip(mainloop: &MainLoopRc, core: &CoreRc) -> bool {
+    let Ok(asked) = core.sync(0) else {
+        return false;
+    };
+    let answered = Rc::new(Cell::new(false));
+    let _listener = core
+        .add_listener_local()
+        .done({
+            let (answered, quit) = (answered.clone(), mainloop.clone());
+            move |id, seq| {
+                if id == PW_ID_CORE && seq == asked {
+                    answered.set(true);
+                    quit.quit();
+                }
+            }
+        })
+        .error({
+            let quit = mainloop.clone();
+            move |id, _seq, _result, _message| {
+                if id == PW_ID_CORE {
+                    quit.quit();
+                }
+            }
+        })
+        .register();
+    let limit = mainloop.loop_().add_timer({
+        let quit = mainloop.clone();
+        move |_| quit.quit()
+    });
+    let _ = limit.update_timer(Some(ANSWER_TIMEOUT), None).into_result();
+    mainloop.run();
+    answered.get()
+}
+
+/// The serial of the node that `key` of the default metadata names now, for a stream to name as its target.
+///
+/// `None` when there is none, or nothing that keeps a default. And `None` when a filter is there for every stream, such as an equaliser in front of the default sink:
+/// the session manager puts it before those alone that name no target, and a stream that plays into it does not move with the default.
+fn serial_of_default(mainloop: &MainLoopRc, core: &CoreRc, key: &'static str) -> Option<u32> {
+    let registry = core.get_registry_rc().ok()?;
+    let serials: Rc<RefCell<HashMap<String, u32>>> = Rc::default();
+    let name: Rc<RefCell<Option<String>>> = Rc::default();
+    let has_filter = Rc::new(Cell::new(false));
+    // What is listened to until the server has answered. A listener goes before what it listens to.
+    let kept: Rc<RefCell<Vec<Box<dyn Any>>>> = Rc::default();
+    let _listener = registry
+        .add_listener_local()
+        .global({
+            let (serials, name) = (serials.clone(), name.clone());
+            let (has_filter, kept) = (has_filter.clone(), kept.clone());
+            let registry = registry.clone();
+            move |global| {
+                let Some(props) = global.props else {
+                    return;
+                };
+                let class = props.get(*pw::keys::MEDIA_CLASS);
+                match global.type_ {
+                    ObjectType::Node if matches!(class, Some(audio::SINK | audio::DUPLEX)) => {
+                        let serial = props
+                            .get(*pw::keys::OBJECT_SERIAL)
+                            .and_then(|serial| serial.parse().ok());
+                        if let (Some(sink), Some(serial)) =
+                            (props.get(*pw::keys::NODE_NAME), serial)
+                        {
+                            serials.borrow_mut().insert(sink.to_owned(), serial);
+                        }
+                        let Ok(sink) = registry.bind::<Node, _>(global) else {
+                            return;
+                        };
+                        let has_filter = has_filter.clone();
+                        let listener = sink
+                            .add_listener_local()
+                            .info(move |info| {
+                                let smart = info.props().and_then(|props| props.get(SMART_FILTER));
+                                if matches!(smart, Some("true" | "1")) {
+                                    has_filter.set(true);
+                                }
+                            })
+                            .register();
+                        kept.borrow_mut().push(Box::new((listener, sink)));
+                    }
+                    ObjectType::Metadata if props.get(METADATA_NAME) == Some(default::NAME) => {
+                        let Ok(metadata) = registry.bind::<Metadata, _>(global) else {
+                            return;
+                        };
+                        let name = name.clone();
+                        let listener = metadata
+                            .add_listener_local()
+                            .property(move |_subject, prop_key, _type, value| {
+                                if prop_key == Some(key) {
+                                    *name.borrow_mut() = value.and_then(default::node_name);
+                                }
+                                0
+                            })
+                            .register();
+                        kept.borrow_mut().push(Box::new((listener, metadata)));
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .register();
+    // First comes everything there is, and then what the sinks and the metadata say.
+    let answered = round_trip(mainloop, core) && round_trip(mainloop, core);
+    if !answered || has_filter.get() {
+        return None;
+    }
+    let name = name.borrow();
+    serials.borrow().get(name.as_deref()?).copied()
 }
 
 /// Holds the metadata proxy and its listener alive for the duration of the stream, so that
@@ -686,7 +911,7 @@ where
 {
     let ConnectParams {
         config,
-        properties,
+        mut properties,
         sample_format,
         last_quantum,
         start,
@@ -699,6 +924,14 @@ where
     let mainloop = MainLoopRc::new(None)?;
     let context = ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(remote_props())?;
+
+    // The sink that is the default now is named as the target. Without one, WirePlumber 0.5 links the stream to a new default as well, at once and at full level, while
+    // it still plays on the old one, whatever it says of being moved. With one, it stays where it is until its owner has faded it out.
+    if is_default_device && connect_automatically {
+        if let Some(serial) = serial_of_default(&mainloop, &core, default::SINK) {
+            properties.insert(*pw::keys::TARGET_OBJECT, serial.to_string());
+        }
+    }
 
     let error_callback: ErrorCallbackArc = Arc::new(Mutex::new(error_callback));
     let invalidated = Arc::new(AtomicBool::new(false));
@@ -724,26 +957,32 @@ where
     };
 
     let error_callback_out = error_callback.clone();
-    #[cfg(all(target_os = "linux", feature = "realtime"))]
-    let rt_promoter = RtPromoter::spawn(error_callback.clone(), config.sample_rate);
-    let data = UserData {
+    let signals = Arc::new(Signals::default());
+    let sound = for_the_sound_thread(SoundSide {
         data_callback,
-        error_callback,
+        error_callback: error_callback.clone(),
         sample_format,
-        format: Default::default(),
+        channels: config.channels,
+        rate: config.sample_rate,
         last_quantum,
         start,
         draining,
-        invalidated: invalidated.clone(),
+        pending_device_changed: pending_device_changed.clone(),
+        signals: signals.clone(),
+        cycles: CycleWatch::default(),
+        #[cfg(all(target_os = "linux", feature = "realtime"))]
+        raiser: Raiser::new(error_callback.clone(), LIBRARY_RAISES),
+    });
+    let control = ControlSide {
+        error_callback,
+        sample_format,
+        channels: config.channels,
+        rate: config.sample_rate,
+        format: Default::default(),
         is_default_device,
         has_connected: false,
-        pending_device_changed: pending_device_changed.clone(),
-        spa_io_clock: std::ptr::null(),
-        xrun_recovering: false,
-        #[cfg(feature = "realtime")]
-        rt_promoted_frames: 0,
-        #[cfg(all(target_os = "linux", feature = "realtime"))]
-        rt_promoter,
+        invalidated: invalidated.clone(),
+        signals,
     };
     let channels = config.channels as _;
     let rate = config.sample_rate as _;
@@ -753,150 +992,59 @@ where
         properties,
     )?;
 
-    let listener = stream
-        .add_local_listener_with_user_data(data)
-        .param_changed(move |stream, user_data, id, param| {
-            let Some(param) = param else {
-                return;
-            };
-            if id != ParamType::Format.as_raw() {
-                return;
-            }
-
-            let (media_type, media_subtype) = match format_utils::parse_format(param) {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-
-            // only accept raw audio
-            if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
-                return;
-            }
-            // call a helper function to parse the format for us.
-            // When the format update, we check the format first, in case it does not fit what we
-            // set
-            match user_data.format.parse(param) {
-                Ok(_) => {
-                    let current_channels = user_data.format.channels();
-                    let current_rate = user_data.format.rate();
-                    let expected_fmt =
-                        AudioFormat::from(user_data.sample_format);
-                    let current_fmt = user_data.format.format();
-                    let mismatch = current_channels != channels
-                        || current_rate != rate
-                        || current_fmt != expected_fmt;
-                    if mismatch && !user_data.invalidated.swap(true, Ordering::Relaxed) {
-                        let fmt_note = if current_fmt != expected_fmt {
-                            "; sample format differs"
-                        } else {
-                            ""
-                        };
-                        emit_error(
-                            &user_data.error_callback,
-                            Error::with_message(
-                                ErrorKind::UnsupportedConfig,
-                                format!("Negotiated format mismatch: expected {channels} channels at {rate} Hz, got {current_channels} channels at {current_rate} Hz{fmt_note}"),
-                            ),
-                        );
-                        if let Err(e) = stream.set_active(false) {
-                            emit_error(
-                                &user_data.error_callback,
-                                Error::with_message(
-                                    ErrorKind::StreamInvalidated,
-                                    format!("Failed to stop stream: {e}"),
-                                ),
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    if !user_data.invalidated.swap(true, Ordering::Relaxed) {
-                        emit_error(
-                            &user_data.error_callback,
-                            Error::with_message(
-                                ErrorKind::StreamInvalidated,
-                                format!("Failed to parse negotiated audio format: {e}"),
-                            ),
-                        );
-                        if let Err(e) = stream.set_active(false) {
-                            emit_error(
-                                &user_data.error_callback,
-                                Error::with_message(
-                                    ErrorKind::StreamInvalidated,
-                                    format!("Failed to stop stream: {e}"),
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-        })
-        .state_changed(|_stream, user_data, _old, new| {
-            user_data.state_changed(new);
-        })
-        .io_changed(|_stream, user_data, id, area, _size| {
-            if id == SPA_IO_Clock {
-                user_data.spa_io_clock = area as *const spa_io_clock;
-            }
-        })
-        .process(|stream, user_data| {
-            if user_data.pending_device_changed.load(Ordering::Relaxed)
-                && try_emit_error(
-                    &user_data.error_callback,
-                    Error::with_message(ErrorKind::DeviceChanged, "Default device changed"),
-                )
-                .is_ok()
-            {
-                user_data.pending_device_changed.store(false, Ordering::Relaxed);
-            }
-            let xrun = user_data.check_xrun();
-
-            let n_channels = user_data.format.channels();
-            if n_channels == 0 {
+    let sound_listener = stream
+        .add_local_listener_with_user_data(sound)
+        .process(|stream, sound| {
+            if !sound.begin() {
                 return; // format not yet negotiated by param_changed
             }
-
-            if let Some(mut buffer) = stream.dequeue_buffer() {
-                // Read the requested frame count before mutably borrowing datas_mut(); fall back
-                // to the last negotiated quantum when a cycle outside the driver's schedule reports 0.
-                let requested = match buffer.requested() as usize {
-                    0 => user_data.last_quantum.load(Ordering::Relaxed) as usize,
-                    requested => requested,
-                };
-                let datas = buffer.datas_mut();
-                if datas.is_empty() {
-                    return;
-                }
-                let buf_data = &mut datas[0];
-
-                let stride = user_data.sample_format.sample_size() * n_channels as usize;
-                // frames = samples / channels or frames = data_len / stride
-                // Honor the frame count PipeWire requests this cycle, capped by the
-                // mapped buffer capacity to guard against any mismatch.
-                let frames = requested.min(buf_data.as_raw().maxsize as usize / stride);
-                let Some(samples) = buf_data.data() else {
-                    return;
-                };
-
-                // samples = frames * channels or samples = data_len / sample_size
-                let n_samples = frames * n_channels as usize;
-
-                // Pre-fill only the active region with equilibrium before handing it to the
-                // callback.
-                let active = &mut samples[..frames * stride];
-                fill_equilibrium(active, user_data.sample_format);
-
-                let data = active.as_mut_ptr() as *mut ();
-                let mut data =
-                    unsafe { Data::from_parts(data, n_samples, user_data.sample_format) };
-                user_data.publish_data_out(stream, frames, &mut data, xrun);
-                let chunk = buf_data.chunk_mut();
-                *chunk.offset_mut() = 0;
-                *chunk.stride_mut() = stride as i32;
-                *chunk.size_mut() = (frames * stride) as u32;
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            // Read the requested frame count before mutably borrowing datas_mut(); fall back
+            // to the last negotiated quantum when a cycle outside the driver's schedule reports 0.
+            let requested = match buffer.requested() as usize {
+                0 => sound.last_quantum.load(Ordering::Relaxed) as usize,
+                requested => requested,
+            };
+            let datas = buffer.datas_mut();
+            if datas.is_empty() {
+                return;
             }
+            let buf_data = &mut datas[0];
+
+            let n_channels = usize::from(sound.channels);
+            let stride = sound.sample_format.sample_size() * n_channels;
+            // frames = samples / channels or frames = data_len / stride
+            // Honor the frame count PipeWire requests this cycle, capped by the
+            // mapped buffer capacity to guard against any mismatch.
+            let frames = requested.min(buf_data.as_raw().maxsize as usize / stride);
+            let Some(samples) = buf_data.data() else {
+                return;
+            };
+
+            // samples = frames * channels or samples = data_len / sample_size
+            let n_samples = frames * n_channels;
+
+            // Pre-fill only the active region with equilibrium before handing it to the
+            // callback.
+            let active = &mut samples[..frames * stride];
+            fill_equilibrium(active, sound.sample_format);
+
+            let data = active.as_mut_ptr() as *mut ();
+            let mut data = unsafe { Data::from_parts(data, n_samples, sound.sample_format) };
+            sound.publish_data_out(stream, frames, &mut data);
+            let chunk = buf_data.chunk_mut();
+            *chunk.offset_mut() = 0;
+            *chunk.stride_mut() = stride as i32;
+            *chunk.size_mut() = (frames * stride) as u32;
         })
-        .drained(move |_stream, _user_data| {
+        .register()?;
+    let control_listener = stream
+        .add_local_listener_with_user_data(control)
+        .param_changed(|stream, control, id, param| control.param_changed(stream, id, param))
+        .state_changed(|_stream, control, _old, new| control.state_changed(new))
+        .drained(move |_stream, _control| {
             if let Some(drained) = &drained {
                 let (mutex, cvar) = drained.as_ref();
                 *mutex.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -904,6 +1052,10 @@ where
             }
         })
         .register()?;
+    let listener = Listeners {
+        _sound: sound_listener,
+        _control: control_listener,
+    };
     let mut audio_info = AudioInfoRaw::new();
     audio_info.set_format(sample_format.into());
     audio_info.set_rate(rate);
@@ -922,11 +1074,9 @@ where
 
     let mut params = [Pod::from_bytes(&values).unwrap()];
 
-    // RT_PROCESS is intentionally absent: with add_local_listener the process callback always
-    // runs on this mainloop thread, not the separate data-loop thread RT_PROCESS creates.
-    // That thread promotes itself to RT from the process callback, once when the negotiated
-    // quantum is known and again whenever PipeWire renegotiates it.
-    let mut flags = StreamFlags::MAP_BUFFERS | StreamFlags::INACTIVE;
+    // RT_PROCESS: `process` runs on PipeWire's data thread, which PipeWire raises to real-time priority, and in the same
+    // cycle that asks for it. Without the flag it runs on this main loop's thread, at ordinary priority and a cycle late.
+    let mut flags = StreamFlags::MAP_BUFFERS | StreamFlags::INACTIVE | StreamFlags::RT_PROCESS;
     if connect_automatically {
         flags |= StreamFlags::AUTOCONNECT;
     }
@@ -998,28 +1148,33 @@ where
     };
 
     let error_callback_out = error_callback.clone();
-    #[cfg(all(target_os = "linux", feature = "realtime"))]
-    let rt_promoter = RtPromoter::spawn(error_callback.clone(), config.sample_rate);
-    let data = UserData {
+    let signals = Arc::new(Signals::default());
+    let sound = for_the_sound_thread(SoundSide {
         data_callback,
-        error_callback,
+        error_callback: error_callback.clone(),
         sample_format,
-        format: Default::default(),
+        channels: config.channels,
+        rate: config.sample_rate,
         last_quantum,
         start,
         draining,
-        invalidated: invalidated.clone(),
+        pending_device_changed: pending_device_changed.clone(),
+        signals: signals.clone(),
+        cycles: CycleWatch::default(),
+        #[cfg(all(target_os = "linux", feature = "realtime"))]
+        raiser: Raiser::new(error_callback.clone(), LIBRARY_RAISES),
+    });
+    let control = ControlSide {
+        error_callback,
+        sample_format,
+        channels: config.channels,
+        rate: config.sample_rate,
+        format: Default::default(),
         is_default_device,
         has_connected: false,
-        pending_device_changed: pending_device_changed.clone(),
-        spa_io_clock: std::ptr::null(),
-        xrun_recovering: false,
-        #[cfg(feature = "realtime")]
-        rt_promoted_frames: 0,
-        #[cfg(all(target_os = "linux", feature = "realtime"))]
-        rt_promoter,
+        invalidated: invalidated.clone(),
+        signals,
     };
-
     let channels = config.channels as _;
     let rate = config.sample_rate as _;
     let stream = StreamRc::new(
@@ -1027,136 +1182,53 @@ where
         &format!("cpal_pw_in_{}", std::process::id()),
         properties,
     )?;
-    let listener = stream
-        .add_local_listener_with_user_data(data)
-        .param_changed(move |stream, user_data, id, param| {
-            let Some(param) = param else {
-                return;
-            };
-            if id != ParamType::Format.as_raw() {
-                return;
-            }
 
-            let (media_type, media_subtype) = match format_utils::parse_format(param) {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-
-            // only accept raw audio
-            if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
-                return;
-            }
-
-            // call a helper function to parse the format for us.
-            // When the format update, we check the format first, in case it does not fit what we
-            // set
-            match user_data.format.parse(param) {
-                Ok(_) => {
-                    let current_channels = user_data.format.channels();
-                    let current_rate = user_data.format.rate();
-                    let expected_fmt =
-                        AudioFormat::from(user_data.sample_format);
-                    let current_fmt = user_data.format.format();
-                    let mismatch = current_channels != channels
-                        || current_rate != rate
-                        || current_fmt != expected_fmt;
-                    if mismatch && !user_data.invalidated.swap(true, Ordering::Relaxed) {
-                        let fmt_note = if current_fmt != expected_fmt {
-                            "; sample format differs"
-                        } else {
-                            ""
-                        };
-                        emit_error(
-                            &user_data.error_callback,
-                            Error::with_message(
-                                ErrorKind::UnsupportedConfig,
-                                format!("Negotiated format mismatch: expected {channels} channels at {rate} Hz, got {current_channels} channels at {current_rate} Hz{fmt_note}"),
-                            ),
-                        );
-                        if let Err(e) = stream.set_active(false) {
-                            emit_error(
-                                &user_data.error_callback,
-                                Error::with_message(
-                                    ErrorKind::StreamInvalidated,
-                                    format!("Failed to stop stream: {e}"),
-                                ),
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    if !user_data.invalidated.swap(true, Ordering::Relaxed) {
-                        emit_error(
-                            &user_data.error_callback,
-                            Error::with_message(
-                                ErrorKind::StreamInvalidated,
-                                format!("Failed to parse negotiated audio format: {e}"),
-                            ),
-                        );
-                        if let Err(e) = stream.set_active(false) {
-                            emit_error(
-                                &user_data.error_callback,
-                                Error::with_message(
-                                    ErrorKind::StreamInvalidated,
-                                    format!("Failed to stop stream: {e}"),
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-        })
-        .state_changed(|_stream, user_data, _old, new| {
-            user_data.state_changed(new);
-        })
-        .io_changed(|_stream, user_data, id, area, _size| {
-            if id == SPA_IO_Clock {
-                user_data.spa_io_clock = area as *const spa_io_clock;
-            }
-        })
-        .process(|stream, user_data| {
-            if user_data.pending_device_changed.load(Ordering::Relaxed)
-                && try_emit_error(
-                    &user_data.error_callback,
-                    Error::with_message(ErrorKind::DeviceChanged, "Default device changed"),
-                )
-                .is_ok()
-            {
-                user_data.pending_device_changed.store(false, Ordering::Relaxed);
-            }
-            let xrun = user_data.check_xrun();
-
-            let n_channels = user_data.format.channels();
-            if n_channels == 0 {
+    let sound_listener = stream
+        .add_local_listener_with_user_data(sound)
+        .process(|stream, sound| {
+            if !sound.begin() {
                 return; // format not yet negotiated by param_changed
             }
-
-            if let Some(mut buffer) = stream.dequeue_buffer() {
-                let datas = buffer.datas_mut();
-                if datas.is_empty() {
-                    return;
-                }
-                let data = &mut datas[0];
-                let stride = user_data.sample_format.sample_size() * n_channels as usize;
-                let offset = data.chunk().offset() as usize;
-                let size = data.chunk().size() as usize;
-
-                let Some(samples) = data.data() else {
-                    return;
-                };
-                // offset/size semantics: spa/buffer/buffer.h.
-                let maxsize = samples.len();
-                let offset = offset % maxsize;
-                let frames = size.min(maxsize - offset) / stride;
-                let valid = &mut samples[offset..offset + frames * stride];
-
-                let ptr = valid.as_mut_ptr() as *mut ();
-                let n_samples = frames * n_channels as usize;
-                let data = unsafe { Data::from_parts(ptr, n_samples, user_data.sample_format) };
-                user_data.publish_data_in(stream, frames, &data, xrun);
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let datas = buffer.datas_mut();
+            if datas.is_empty() {
+                return;
             }
+            let data = &mut datas[0];
+            let n_channels = usize::from(sound.channels);
+            let stride = sound.sample_format.sample_size() * n_channels;
+            let offset = data.chunk().offset() as usize;
+            let size = data.chunk().size() as usize;
+
+            let Some(samples) = data.data() else {
+                return;
+            };
+            // offset/size semantics: spa/buffer/buffer.h.
+            let maxsize = samples.len();
+            if maxsize == 0 {
+                return;
+            }
+            let offset = offset % maxsize;
+            let frames = size.min(maxsize - offset) / stride;
+            let valid = &mut samples[offset..offset + frames * stride];
+
+            let ptr = valid.as_mut_ptr() as *mut ();
+            let n_samples = frames * n_channels;
+            let data = unsafe { Data::from_parts(ptr, n_samples, sound.sample_format) };
+            sound.publish_data_in(stream, frames, &data);
         })
         .register()?;
+    let control_listener = stream
+        .add_local_listener_with_user_data(control)
+        .param_changed(|stream, control, id, param| control.param_changed(stream, id, param))
+        .state_changed(|_stream, control, _old, new| control.state_changed(new))
+        .register()?;
+    let listener = Listeners {
+        _sound: sound_listener,
+        _control: control_listener,
+    };
     let mut audio_info = AudioInfoRaw::new();
     audio_info.set_format(sample_format.into());
     audio_info.set_rate(rate);
@@ -1175,11 +1247,9 @@ where
 
     let mut params = [Pod::from_bytes(&values).unwrap()];
 
-    // RT_PROCESS is intentionally absent: with add_local_listener the process callback always
-    // runs on this mainloop thread, not the separate data-loop thread RT_PROCESS creates.
-    // That thread promotes itself to RT from the process callback, once when the negotiated
-    // quantum is known and again whenever PipeWire renegotiates it.
-    let mut flags = StreamFlags::MAP_BUFFERS | StreamFlags::INACTIVE;
+    // RT_PROCESS: `process` runs on PipeWire's data thread, which PipeWire raises to real-time priority, and in the same
+    // cycle that asks for it. Without the flag it runs on this main loop's thread, at ordinary priority and a cycle late.
+    let mut flags = StreamFlags::MAP_BUFFERS | StreamFlags::INACTIVE | StreamFlags::RT_PROCESS;
     if connect_automatically {
         flags |= StreamFlags::AUTOCONNECT;
     }
