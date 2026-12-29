@@ -11,6 +11,25 @@ pub(crate) fn maybe_init_logging() {
     });
 }
 
+type LogFn = unsafe extern "C" fn(*const libc::c_char);
+
+/// The error function most recently registered with JACK.
+static ERROR_FN: std::sync::Mutex<Option<LogFn>> = std::sync::Mutex::new(None);
+
+/// Log an error message through the same handler JACK uses for its own errors. Does not allocate.
+///
+/// `msg` must be NUL-terminated, e.g. `b"message\0"`; otherwise nothing is logged.
+pub(crate) fn log_error(msg: &'static [u8]) {
+    if msg.last() != Some(&0) {
+        return;
+    }
+    maybe_init_logging();
+    let error_fn = ERROR_FN.lock().ok().and_then(|f| *f);
+    if let Some(error_fn) = error_fn {
+        unsafe { error_fn(msg.as_ptr() as *const libc::c_char) };
+    }
+}
+
 /// Describes how JACK should log info and error messages.
 #[derive(Copy, Clone, Debug)]
 pub enum LoggerType {
@@ -31,12 +50,17 @@ pub enum LoggerType {
 }
 
 impl Default for LoggerType {
-    #[cfg(feature = "log")]
+    #[cfg(test)]
+    fn default() -> LoggerType {
+        LoggerType::Stdio
+    }
+
+    #[cfg(all(not(test), feature = "log"))]
     fn default() -> LoggerType {
         LoggerType::Log
     }
 
-    #[cfg(not(feature = "log"))]
+    #[cfg(all(not(test), not(feature = "log")))]
     fn default() -> LoggerType {
         LoggerType::Stdio
     }
@@ -66,6 +90,14 @@ fn set_logger_impl(logger: LoggerType) {
         LoggerType::Log => error_handler,
         LoggerType::Custom { error, .. } => error,
     };
+    if let Ok(mut f) = ERROR_FN.lock() {
+        *f = Some(error_fn);
+    }
+    // Without the JACK library there is nothing to configure, and calling into it would panic.
+    #[cfg(feature = "dynamic_loading")]
+    if jack_sys::load_functions().is_err() {
+        return;
+    }
     unsafe {
         jack_sys::jack_set_error_function(Some(error_fn));
         jack_sys::jack_set_info_function(Some(info_fn));
@@ -74,47 +106,55 @@ fn set_logger_impl(logger: LoggerType) {
 
 #[cfg(feature = "log")]
 unsafe extern "C" fn error_handler(msg: *const libc::c_char) {
-    let res = catch_unwind(|| match std::ffi::CStr::from_ptr(msg).to_str() {
-        Ok(msg) => log::error!("{}", msg),
-        Err(err) => log::error!("failed to log to JACK error: {:?}", err),
-    });
-    if let Err(err) = res {
-        eprintln!("{err:?}");
-        std::mem::forget(err);
+    unsafe {
+        let res = catch_unwind(|| match std::ffi::CStr::from_ptr(msg).to_str() {
+            Ok(msg) => log::error!("{}", msg),
+            Err(err) => log::error!("failed to log to JACK error: {:?}", err),
+        });
+        if let Err(err) = res {
+            eprintln!("{err:?}");
+            std::mem::forget(err);
+        }
     }
 }
 
 #[cfg(feature = "log")]
 unsafe extern "C" fn info_handler(msg: *const libc::c_char) {
-    let res = catch_unwind(|| match std::ffi::CStr::from_ptr(msg).to_str() {
-        Ok(msg) => log::info!("{}", msg),
-        Err(err) => log::error!("failed to log to JACK info: {:?}", err),
-    });
-    if let Err(err) = res {
-        eprintln!("{err:?}");
-        std::mem::forget(err);
+    unsafe {
+        let res = catch_unwind(|| match std::ffi::CStr::from_ptr(msg).to_str() {
+            Ok(msg) => log::info!("{}", msg),
+            Err(err) => log::error!("failed to log to JACK info: {:?}", err),
+        });
+        if let Err(err) = res {
+            eprintln!("{err:?}");
+            std::mem::forget(err);
+        }
     }
 }
 
 unsafe extern "C" fn stderr_handler(msg: *const libc::c_char) {
-    let res = catch_unwind(|| match std::ffi::CStr::from_ptr(msg).to_str() {
-        Ok(msg) => eprintln!("{}", msg),
-        Err(err) => eprintln!("failed to log to JACK error: {:?}", err),
-    });
-    if let Err(err) = res {
-        eprintln!("{err:?}");
-        std::mem::forget(err);
+    unsafe {
+        let res = catch_unwind(|| match std::ffi::CStr::from_ptr(msg).to_str() {
+            Ok(msg) => eprintln!("{}", msg),
+            Err(err) => eprintln!("failed to log to JACK error: {:?}", err),
+        });
+        if let Err(err) = res {
+            eprintln!("{err:?}");
+            std::mem::forget(err);
+        }
     }
 }
 
 unsafe extern "C" fn stdout_handler(msg: *const libc::c_char) {
-    let res = catch_unwind(|| match std::ffi::CStr::from_ptr(msg).to_str() {
-        Ok(msg) => println!("{}", msg),
-        Err(err) => println!("failed to log to JACK info: {:?}", err),
-    });
-    if let Err(err) = res {
-        eprintln!("{err:?}");
-        std::mem::forget(err);
+    unsafe {
+        let res = catch_unwind(|| match std::ffi::CStr::from_ptr(msg).to_str() {
+            Ok(msg) => println!("{}", msg),
+            Err(err) => println!("failed to log to JACK info: {:?}", err),
+        });
+        if let Err(err) = res {
+            eprintln!("{err:?}");
+            std::mem::forget(err);
+        }
     }
 }
 

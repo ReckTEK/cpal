@@ -1,17 +1,38 @@
 //! Properties, AKA [Meta Data](https://jackaudio.org/api/group__Metadata.html)
 //!
+use std::borrow::Cow;
 use std::panic::catch_unwind;
 
 use j::jack_uuid_t as uuid;
 use jack_sys as j;
 
-/// A description of a Metadata change describint a creation, change or deletion, its owner
+/// A description of a Metadata change describing a creation, change or deletion, its owner
 /// `subject` and `key`.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// `key` is `None` when JACK reports a change without a key. This happens for `Deleted` when all
+/// properties of `subject` were removed (see [`Client::property_remove_subject`]), or when all
+/// properties of all subjects were removed (see [`Client::property_remove_all`]), in which case
+/// `subject` is the empty UUID `0`.
+/// Both null and empty keys from JACK are represented as `None`.
+///
+/// Non-UTF-8 keys are converted lossily, invalid bytes are replaced with `U+FFFD`.
+///
+/// [`Client::property_remove_subject`]: crate::Client::property_remove_subject
+/// [`Client::property_remove_all`]: crate::Client::property_remove_all
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PropertyChange<'a> {
-    Created { subject: uuid, key: &'a str },
-    Changed { subject: uuid, key: &'a str },
-    Deleted { subject: uuid, key: &'a str },
+    Created {
+        subject: uuid,
+        key: Option<Cow<'a, str>>,
+    },
+    Changed {
+        subject: uuid,
+        key: Option<Cow<'a, str>>,
+    },
+    Deleted {
+        subject: uuid,
+        key: Option<Cow<'a, str>>,
+    },
 }
 
 /// A trait for reacting to property changes.
@@ -31,28 +52,44 @@ pub(crate) unsafe extern "C" fn property_changed<P>(
 ) where
     P: PropertyChangeHandler,
 {
-    let res = catch_unwind(|| {
-        let h: &mut P = &mut *(arg as *mut P);
-        let key_c = std::ffi::CStr::from_ptr(key);
-        let key = key_c.to_str().expect("to convert key to valid str");
-        let c = match change {
-            j::PropertyCreated => PropertyChange::Created { subject, key },
-            j::PropertyDeleted => PropertyChange::Deleted { subject, key },
-            _ => PropertyChange::Changed { subject, key },
-        };
-        h.property_changed(&c);
-    });
-    if let Err(err) = res {
-        eprintln!("{err:?}");
-        std::mem::forget(err);
+    unsafe {
+        let res = catch_unwind(|| {
+            let h: &mut P = &mut *(arg as *mut P);
+            // JACK can report bulk changes with either a NULL key or an empty string.
+            let key = if key.is_null() {
+                None
+            } else {
+                let key = std::ffi::CStr::from_ptr(key).to_string_lossy();
+                if key.is_empty() { None } else { Some(key) }
+            };
+            let c = match change {
+                j::PropertyCreated => PropertyChange::Created { subject, key },
+                j::PropertyDeleted => PropertyChange::Deleted { subject, key },
+                _ => PropertyChange::Changed { subject, key },
+            };
+            h.property_changed(&c);
+        });
+        if let Err(err) = res {
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            #[cfg(feature = "log")]
+            log::error!("panic in property change handler: {msg}");
+            #[cfg(not(feature = "log"))]
+            eprintln!("panic in property change handler: {msg}");
+            std::mem::forget(err);
+        }
     }
 }
 
 pub use metadata::*;
 
 mod metadata {
-    use super::{j, uuid, PropertyChange, PropertyChangeHandler};
+    use super::{PropertyChange, PropertyChangeHandler, j, uuid};
     use crate::Error;
+    use crate::jack_utils::to_cstring;
     use std::{
         collections::HashMap,
         ffi,
@@ -63,11 +100,13 @@ mod metadata {
     use crate::Client;
 
     /// A helper enum, allowing for sending changes between threads.
+    ///
+    /// See [`PropertyChange`] for the meaning of a `None` key.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum PropertyChangeOwned {
-        Created { subject: uuid, key: String },
-        Changed { subject: uuid, key: String },
-        Deleted { subject: uuid, key: String },
+        Created { subject: uuid, key: Option<String> },
+        Changed { subject: uuid, key: Option<String> },
+        Deleted { subject: uuid, key: Option<String> },
     }
 
     /// A piece of Metadata on a Jack `subject`: either a port or a client.
@@ -119,45 +158,48 @@ mod metadata {
         }
     }
 
+    /// Convert a property type from JACK. Servers report a missing type either as NULL (jackd2) or
+    /// as an empty string (PipeWire), so both become `None`.
+    unsafe fn property_type(typ: *const ::libc::c_char) -> Option<String> {
+        unsafe {
+            if typ.is_null() {
+                return None;
+            }
+            let typ = ffi::CStr::from_ptr(typ).to_string_lossy();
+            if typ.is_empty() {
+                None
+            } else {
+                Some(typ.into_owned())
+            }
+        }
+    }
+
     //helper to convert to an Option<PropertyMap> and free
     unsafe fn description_to_map_free(
         description: *mut j::jack_description_t,
     ) -> Option<PropertyMap> {
-        let description = NonNull::new(description)?;
-        let mut properties = HashMap::new();
-        let len = description.as_ref().property_cnt;
-        // The check is required as from_raw_parts doesn't like receiving a null ptr, even if the
-        // length is 0.
-        if len > 0 {
-            let properties_slice =
-                std::slice::from_raw_parts(description.as_ref().properties, len as usize);
-            for prop in properties_slice {
-                let typ = if prop._type.is_null() {
-                    None
-                } else {
-                    Some(
-                        ffi::CStr::from_ptr(prop._type)
-                            .to_str()
-                            .expect("to convert type to str")
-                            .to_string(),
-                    )
-                };
-                properties.insert(
-                    ffi::CStr::from_ptr(prop.key)
-                        .to_str()
-                        .expect("to turn key to str")
-                        .to_string(),
-                    Property::new(
-                        ffi::CStr::from_ptr(prop.data)
-                            .to_str()
-                            .expect("to turn data to str"),
-                        typ,
-                    ),
-                );
+        unsafe {
+            let description = NonNull::new(description)?;
+            let mut properties = HashMap::new();
+            let len = description.as_ref().property_cnt;
+            // The check is required as from_raw_parts doesn't like receiving a null ptr, even if the
+            // length is 0.
+            if len > 0 {
+                let properties_slice =
+                    std::slice::from_raw_parts(description.as_ref().properties, len as usize);
+                for prop in properties_slice {
+                    // Lossy conversions so that non-UTF-8 data from other clients can't panic and leak
+                    // `description`.
+                    let typ = property_type(prop._type);
+                    properties.insert(
+                        ffi::CStr::from_ptr(prop.key).to_string_lossy().into_owned(),
+                        Property::new(ffi::CStr::from_ptr(prop.data).to_string_lossy(), typ),
+                    );
+                }
             }
+            j::jack_free_description(description.as_ptr(), 0);
+            Some(properties)
         }
-        j::jack_free_description(description.as_ptr(), 0);
-        Some(properties)
     }
 
     impl Property {
@@ -194,7 +236,8 @@ mod metadata {
         /// * `subject` - The subject of the property.
         /// * `key` - The key of the property, a URI String.
         pub fn property_get(&self, subject: uuid, key: &str) -> Option<Property> {
-            let key = ffi::CString::new(key).expect("key to be convert to CString");
+            // No key contains a NUL byte.
+            let key = ffi::CString::new(key).ok()?;
             let mut value: MaybeUninit<*mut ::libc::c_char> = MaybeUninit::uninit();
             let mut typ: MaybeUninit<*mut ::libc::c_char> = MaybeUninit::uninit();
 
@@ -205,12 +248,8 @@ mod metadata {
                     let value = value.assume_init();
                     let typ = typ.assume_init();
                     let r = Some(Property::new(
-                        ffi::CStr::from_ptr(value).to_str().unwrap(),
-                        if typ.is_null() {
-                            None
-                        } else {
-                            Some(ffi::CStr::from_ptr(typ).to_str().unwrap().to_string())
-                        },
+                        ffi::CStr::from_ptr(value).to_string_lossy(),
+                        property_type(typ),
                     ));
                     j::jack_free(value as _);
                     if !typ.is_null() {
@@ -232,11 +271,18 @@ mod metadata {
         /// # Remarks
         ///
         /// * The Jack API calls this data a 'description'.
-        pub fn property_get_subject(&self, subject: uuid) -> Option<PropertyMap> {
-            let mut description: MaybeUninit<j::jack_description_t> = MaybeUninit::uninit();
+        /// * Returns an empty map if the subject has no properties.
+        pub fn property_get_subject(&self, subject: uuid) -> PropertyMap {
+            let mut description: MaybeUninit<j::jack_description_t> = MaybeUninit::zeroed();
             unsafe {
-                let _ = j::jack_get_properties(subject, description.as_mut_ptr());
-                description_to_map_free(description.as_mut_ptr())
+                // On failure, JACK returns -1 and leaves `description` untouched, so there is
+                // nothing to read or free. jackd2 reports a subject with no properties as
+                // success with an empty description, while PipeWire returns -1. Both yield an
+                // empty map.
+                if j::jack_get_properties(subject, description.as_mut_ptr()) < 0 {
+                    return PropertyMap::new();
+                }
+                description_to_map_free(description.as_mut_ptr()).unwrap_or_default()
             }
         }
 
@@ -276,12 +322,11 @@ mod metadata {
             key: &str,
             property: &Property,
         ) -> Result<(), Error> {
-            let key = ffi::CString::new(key).expect("to create cstring from key");
-            let value =
-                ffi::CString::new(property.value.as_str()).expect("to create cstring from value");
+            let key = to_cstring(key)?;
+            let value = to_cstring(&property.value)?;
+            let typ = property.typ().map(to_cstring).transpose()?;
             map_error(|| unsafe {
-                if let Some(t) = property.typ() {
-                    let t = ffi::CString::new(t).unwrap();
+                if let Some(t) = &typ {
                     j::jack_set_property(
                         self.raw(),
                         subject,
@@ -308,7 +353,7 @@ mod metadata {
         /// * `subject` - The subject to remove all properties from.
         /// * `key` - The key of the property to be removed. A URI string.
         pub fn property_remove(&self, subject: uuid, key: &str) -> Result<(), Error> {
-            let key = ffi::CString::new(key).expect("to create cstring from key");
+            let key = to_cstring(key)?;
             map_error(|| unsafe { j::jack_remove_property(self.raw(), subject, key.as_ptr()) })
         }
 
@@ -342,15 +387,15 @@ mod metadata {
             match property {
                 PropertyChange::Created { subject, key } => Self::Created {
                     subject: *subject,
-                    key: key.to_string(),
+                    key: key.as_deref().map(str::to_string),
                 },
                 PropertyChange::Changed { subject, key } => Self::Changed {
                     subject: *subject,
-                    key: key.to_string(),
+                    key: key.as_deref().map(str::to_string),
                 },
                 PropertyChange::Deleted { subject, key } => Self::Deleted {
                     subject: *subject,
-                    key: key.to_string(),
+                    key: key.as_deref().map(str::to_string),
                 },
             }
         }
@@ -360,9 +405,9 @@ mod metadata {
     mod tests {
         use super::*;
         use crate::client::{Client, ClientOptions};
-        use std::sync::mpsc::{channel, Sender};
+        use std::sync::mpsc::{Sender, channel};
 
-        #[test]
+        #[test_log::test]
         fn can_set_and_get() {
             let (c, _) = Client::new("dummy", ClientOptions::default()).unwrap();
 
@@ -381,8 +426,6 @@ mod metadata {
 
             //get subject
             let sub = c.property_get_subject(c.uuid());
-            assert!(sub.is_some());
-            let sub = sub.unwrap();
             assert_eq!(2, sub.len());
 
             assert_eq!(sub.get("blah"), Some(&prop1));
@@ -403,7 +446,56 @@ mod metadata {
             assert_eq!(sub.get("asdf"), None);
         }
 
-        #[test]
+        #[test_log::test]
+        fn property_get_subject_without_properties_is_empty() {
+            let (c, _) = Client::new("", ClientOptions::default()).unwrap();
+            // A subject that was never given any properties. Fill the stack with junk first so that
+            // reading an uninitialized description is likely to be noticed.
+            fn dirty_stack() -> u8 {
+                let junk = [0xa5u8; 4096];
+                std::hint::black_box(&junk)[17]
+            }
+            for _ in 0..100 {
+                dirty_stack();
+                assert!(c.property_get_subject(0xdead_beef_0000_0001).is_empty());
+            }
+        }
+
+        #[test_log::test]
+        fn non_utf8_properties_do_not_panic() {
+            let (c, _) = Client::new("non_utf8", ClientOptions::default()).unwrap();
+            let key = ffi::CString::new(&b"non-utf8-key-\xff"[..]).unwrap();
+            let value = ffi::CString::new(&b"value-\xfe"[..]).unwrap();
+            let typ = ffi::CString::new(&b"type-\xfd"[..]).unwrap();
+            let rc = unsafe {
+                j::jack_set_property(
+                    c.raw(),
+                    c.uuid(),
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    typ.as_ptr(),
+                )
+            };
+            assert_eq!(rc, 0);
+
+            let expected = Property::new("value-\u{fffd}", Some("type-\u{fffd}".into()));
+            assert_eq!(
+                c.property_get(c.uuid(), "non-utf8-key-\u{fffd}"),
+                None,
+                "the lossy key is not the key that was stored"
+            );
+            let sub = c.property_get_subject(c.uuid());
+            assert_eq!(sub.get("non-utf8-key-\u{fffd}"), Some(&expected));
+            let all = c.property_get_all();
+            assert_eq!(
+                all.get(&c.uuid()).unwrap().get("non-utf8-key-\u{fffd}"),
+                Some(&expected)
+            );
+            unsafe { j::jack_remove_property(c.raw(), c.uuid(), key.as_ptr()) };
+        }
+
+        #[test_log::test]
+        #[ignore = "unsupported on pipewire-jack; CI runs ignored tests with JACK2"]
         fn can_remove() {
             let (c1, _) = Client::new("client1", ClientOptions::default()).unwrap();
             let (c2, _) = Client::new("client2", ClientOptions::default()).unwrap();
@@ -453,15 +545,14 @@ mod metadata {
             assert_eq!(Ok(()), c1.property_remove_subject(c1.uuid()));
         }
 
-        #[test]
+        #[test_log::test]
+        #[ignore = "unsupported on pipewire-jack; CI runs ignored tests with JACK2"]
         fn can_property_remove_all() {
             let (c, _) = Client::new("dummy", ClientOptions::default()).unwrap();
             let prop = Property::new("foo", Some("bar".into()));
             assert_eq!(c.property_set(c.uuid(), "blah", &prop), Ok(()));
 
             let sub = c.property_get_subject(c.uuid());
-            assert!(sub.is_some());
-            let sub = sub.unwrap();
             assert_eq!(1, sub.len());
 
             let all = c.property_get_all();
@@ -471,15 +562,14 @@ mod metadata {
             assert_eq!(None, c.property_get(c.uuid(), "blah"));
 
             let sub = c.property_get_subject(c.uuid());
-            assert!(sub.is_some());
-            let sub = sub.unwrap();
             assert_eq!(0, sub.len());
 
             let all = c.property_get_all();
             assert_eq!(0, all.len());
         }
 
-        #[test]
+        #[test_log::test]
+        #[ignore = "unsupported on pipewire-jack; CI runs ignored tests with JACK2"]
         fn client_callbacks() {
             let timeout = std::time::Duration::from_millis(50);
             let prop1 = Property::new("foo", None);
@@ -508,7 +598,7 @@ mod metadata {
             assert_eq!(
                 Ok(PropertyChangeOwned::Created {
                     subject: c2.uuid(),
-                    key: "blah".into()
+                    key: Some("blah".into())
                 }),
                 r
             );
@@ -522,7 +612,7 @@ mod metadata {
             assert_eq!(
                 Ok(PropertyChangeOwned::Changed {
                     subject: c2.uuid(),
-                    key: "blah".into()
+                    key: Some("blah".into())
                 }),
                 r
             );
@@ -532,7 +622,7 @@ mod metadata {
             assert_eq!(
                 Ok(PropertyChangeOwned::Deleted {
                     subject: c2.uuid(),
-                    key: "blah".into()
+                    key: Some("blah".into())
                 }),
                 r
             );
@@ -546,7 +636,7 @@ mod metadata {
             assert_eq!(
                 Ok(PropertyChangeOwned::Created {
                     subject: c2.uuid(),
-                    key: "blah".into()
+                    key: Some("blah".into())
                 }),
                 r
             );
@@ -554,13 +644,112 @@ mod metadata {
             assert_eq!(
                 Ok(PropertyChangeOwned::Created {
                     subject: ac.as_client().uuid(),
-                    key: "mutant".into()
+                    key: Some("mutant".into())
                 }),
                 r
             );
         }
 
-        #[test]
+        fn call_property_changed(
+            key: *const ::libc::c_char,
+            change: j::jack_property_change_t,
+        ) -> Vec<PropertyChangeOwned> {
+            let (sender, receiver) = channel::<PropertyChangeOwned>();
+            let mut handler = ClosurePropertyChangeHandler::new(move |c: &PropertyChange| {
+                sender.send(c.into()).unwrap();
+            });
+            fn call<P: PropertyChangeHandler>(
+                handler: &mut P,
+                key: *const ::libc::c_char,
+                change: j::jack_property_change_t,
+            ) {
+                unsafe {
+                    crate::properties::property_changed::<P>(
+                        42,
+                        key,
+                        change,
+                        handler as *mut P as *mut ::libc::c_void,
+                    )
+                }
+            }
+            call(&mut handler, key, change);
+            drop(handler);
+            receiver.iter().collect()
+        }
+
+        #[test_log::test]
+        fn property_changed_null_key() {
+            assert_eq!(
+                call_property_changed(ptr::null(), j::PropertyDeleted),
+                vec![PropertyChangeOwned::Deleted {
+                    subject: 42,
+                    key: None
+                }]
+            );
+        }
+
+        #[test_log::test]
+        fn property_changed_empty_key() {
+            assert_eq!(
+                call_property_changed(c"".as_ptr(), j::PropertyDeleted),
+                vec![PropertyChangeOwned::Deleted {
+                    subject: 42,
+                    key: None
+                }]
+            );
+        }
+
+        #[test_log::test]
+        fn property_changed_non_utf8_key() {
+            let key = ffi::CString::new(&b"key-\xff"[..]).unwrap();
+            assert_eq!(
+                call_property_changed(key.as_ptr(), j::PropertyCreated),
+                vec![PropertyChangeOwned::Created {
+                    subject: 42,
+                    key: Some("key-\u{fffd}".into())
+                }]
+            );
+        }
+
+        #[test_log::test]
+        #[ignore = "unsupported on pipewire-jack; CI runs ignored tests with JACK2"]
+        fn client_callbacks_remove_subject_and_all() {
+            let timeout = std::time::Duration::from_millis(50);
+            let prop = Property::new("foo", None);
+            let (mut c1, _) = Client::new("client1", ClientOptions::default()).unwrap();
+            let (c2, _) = Client::new("client2", ClientOptions::default()).unwrap();
+            let (sender, receiver): (Sender<PropertyChangeOwned>, _) = channel();
+            assert_eq!(
+                Ok(()),
+                c1.register_property_change_handler(ClosurePropertyChangeHandler::new(
+                    move |change| {
+                        let _ = sender.send(change.into());
+                    }
+                ))
+            );
+            let _ac = c1.activate_async((), ()).unwrap();
+
+            assert_eq!(c2.property_set(c2.uuid(), "blah", &prop), Ok(()));
+            assert!(receiver.recv_timeout(timeout).is_ok());
+            assert_eq!(c2.property_remove_subject(c2.uuid()), Ok(()));
+            assert_eq!(
+                receiver.recv_timeout(timeout),
+                Ok(PropertyChangeOwned::Deleted {
+                    subject: c2.uuid(),
+                    key: None
+                })
+            );
+
+            assert_eq!(c2.property_set(c2.uuid(), "blah", &prop), Ok(()));
+            assert!(receiver.recv_timeout(timeout).is_ok());
+            assert_eq!(c2.property_remove_all(), Ok(()));
+            assert!(matches!(
+                receiver.recv_timeout(timeout),
+                Ok(PropertyChangeOwned::Deleted { key: None, .. })
+            ));
+        }
+
+        #[test_log::test]
         #[should_panic]
         fn double_register() {
             let (mut c, _) = Client::new("client1", ClientOptions::default()).unwrap();

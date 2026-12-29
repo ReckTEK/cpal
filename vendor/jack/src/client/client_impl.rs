@@ -1,11 +1,14 @@
 use jack_sys as j;
+use std::collections::HashMap;
 use std::fmt::Debug;
-use std::sync::Arc;
-use std::{ffi, fmt, ptr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::{ffi, fmt};
 
 use crate::client::common::CREATE_OR_DESTROY_CLIENT_MUTEX;
 use crate::jack_enums::CodeOrMessage;
-use crate::jack_utils::collect_strs;
+use crate::jack_utils::{collect_strs, to_cstring};
+use crate::port::PortState;
 use crate::properties::PropertyChangeHandler;
 use crate::transport::Transport;
 use crate::{
@@ -30,46 +33,193 @@ use crate::{
 /// ```
 pub type InternalClientID = j::jack_intclient_t;
 
-#[allow(dead_code)]
-pub struct Client(
-    *mut j::jack_client_t,
-    Arc<()>,
-    Option<Box<dyn PropertyChangeHandler>>,
-);
+pub struct Client(Arc<ClientHandle>);
 
-unsafe impl Send for Client {}
-unsafe impl Sync for Client {}
+enum PortEntry {
+    Live(Weak<PortState>),
+    Removed,
+}
+
+/// Shared ownership of an open JACK client.
+///
+/// The client is closed when the last strong reference is dropped.
+pub struct ClientHandle {
+    client_ptr: *mut j::jack_client_t,
+    // The client name, decoded lossily once when the client is opened. JACK never renames an
+    // open client, so the cached value stays accurate.
+    name: Box<str>,
+    // Keep callback storage alive until after jack_client_close returns.
+    property_change_handler: Mutex<Option<Box<dyn PropertyChangeHandler>>>,
+    // Liveness of every `Port` created through this client, keyed by the JACK port pointer.
+    // Live entries are weak so that dropping a `Port` never takes this lock, which keeps
+    // `Port::drop` safe to call from the process callback. Expired live entries are pruned on
+    // insertion; removed entries persist until a registration reuses the pointer.
+    ports: Mutex<HashMap<usize, PortEntry>>,
+    // Set once the JACK server shuts the client down. Every port is invalid after that.
+    shut_down: AtomicBool,
+}
+
+// JACK clients support calls from multiple threads. Callback storage is only
+// accessed through the mutex during registration and by JACK's callback thread.
+unsafe impl Send for ClientHandle {}
+unsafe impl Sync for ClientHandle {}
+
+impl ClientHandle {
+    /// Return the underlying JACK client pointer.
+    ///
+    /// Keep a strong reference to this handle alive while using the pointer.
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *mut j::jack_client_t {
+        self.client_ptr
+    }
+
+    /// Return the liveness state for `port_ptr`, shared with every other live `Port` for it.
+    ///
+    /// A lookup cannot revive a removed port, even after every old handle has been dropped.
+    /// Only a registration can allow a fresh valid state for its pointer.
+    pub(crate) fn get_or_create_port_state(&self, port_ptr: *mut j::jack_port_t) -> Arc<PortState> {
+        let mut ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+        let key = port_ptr as usize;
+        match ports.get(&key) {
+            Some(PortEntry::Removed) => {
+                let state = Arc::new(PortState::new());
+                state.invalidate();
+                return state;
+            }
+            Some(PortEntry::Live(state)) => {
+                if let Some(state) = state.upgrade() {
+                    return state;
+                }
+            }
+            None => {}
+        }
+        ports.retain(|_, entry| match entry {
+            PortEntry::Live(state) => state.strong_count() > 0,
+            PortEntry::Removed => true,
+        });
+        let state = Arc::new(PortState::new());
+        ports.insert(key, PortEntry::Live(Arc::downgrade(&state)));
+        state
+    }
+
+    /// Allow a new port at `port_ptr` without replacing an existing live port's state.
+    pub(crate) fn mark_port_registered(&self, port_ptr: *mut j::jack_port_t) {
+        let mut ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = ports
+            .entry(port_ptr as usize)
+            .or_insert_with(|| PortEntry::Live(Weak::new()));
+        if matches!(entry, PortEntry::Removed) {
+            *entry = PortEntry::Live(Weak::new());
+        }
+    }
+
+    /// Mark every `Port` for `port_ptr` as dangling.
+    pub(crate) fn invalidate_port(&self, port_ptr: *mut j::jack_port_t) {
+        let mut ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(PortEntry::Live(state)) = ports.insert(port_ptr as usize, PortEntry::Removed) {
+            if let Some(state) = state.upgrade() {
+                state.invalidate();
+            }
+        }
+    }
+
+    /// Mark every port as dangling because the JACK server shut down.
+    ///
+    /// Lock-free, since it is called from the shutdown callback.
+    pub(crate) fn mark_shut_down(&self) {
+        self.shut_down.store(true, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::Acquire)
+    }
+}
 
 impl Client {
     /// Opens a JACK client with the given name and options. If the client is successfully opened,
     /// then `Ok(client)` is returned. If the JACK server returned an error, then
     /// `Err(Error::ClientError(status))` will be returned. And if the `dynamic_loading` feature is
-    /// enabled and the JACK library could not be loaded, an `Err(Error::LibraryError(message))` is
-    /// returned.
+    /// enabled and the JACK library, or a function this crate requires from it, could not be loaded,
+    /// `Err(Error::LibraryError(message))` is returned.
     ///
     /// Although the client may be successful in opening, there still may be some errors minor
     /// errors when attempting to opening. To access these, check the returned `ClientStatus`.
+    ///
+    /// `options` must not contain `SERVER_NAME`, `LOAD_NAME`, `LOAD_INIT`, or `SESSION_ID`, since
+    /// those require extra arguments that this function does not take. If any are present,
+    /// `Err(Error::InvalidClientOptions(options))` is returned. To connect to a named server, use
+    /// [`Client::new_with_server_name`].
     pub fn new(client_name: &str, options: ClientOptions) -> Result<(Self, ClientStatus), Error> {
+        Self::open(client_name, None, options)
+    }
+
+    /// Opens a JACK client connected to the JACK server named `server_name`. Behaves like
+    /// [`Client::new`] otherwise.
+    ///
+    /// `ClientOptions::SERVER_NAME` is set automatically, and may also be included in `options`.
+    /// `options` must not contain `LOAD_NAME`, `LOAD_INIT`, or `SESSION_ID`; if any are present,
+    /// `Err(Error::InvalidClientOptions(options))` is returned.
+    pub fn new_with_server_name(
+        client_name: &str,
+        server_name: &str,
+        options: ClientOptions,
+    ) -> Result<(Self, ClientStatus), Error> {
+        Self::open(client_name, Some(server_name), options)
+    }
+
+    fn open(
+        client_name: &str,
+        server_name: Option<&str>,
+        options: ClientOptions,
+    ) -> Result<(Self, ClientStatus), Error> {
+        // `jack_client_open` is variadic: these options make libjack read extra arguments via
+        // `va_arg`. Only the server name argument is ever passed, so any other such option would
+        // cause libjack to read garbage.
+        let mut allowed_vararg_options = ClientOptions::empty();
+        if server_name.is_some() {
+            allowed_vararg_options |= ClientOptions::SERVER_NAME;
+        }
+        if !options
+            .intersection(ClientOptions::VARARG_OPTIONS)
+            .difference(allowed_vararg_options)
+            .is_empty()
+        {
+            return Err(Error::InvalidClientOptions(options));
+        }
+
         let _m = CREATE_OR_DESTROY_CLIENT_MUTEX.lock().ok();
 
-        // All of the jack_sys functions below assume the client library is loaded and will panic if
-        // it is not
+        // All of the jack_sys functions below assume the client library and all of its required
+        // symbols are loaded, and will panic if they are not.
         #[cfg(feature = "dynamic_loading")]
-        if let Err(err) = jack_sys::library() {
+        if let Err(err) = jack_sys::load_functions() {
             return Err(Error::LibraryError(err.to_string()));
         }
 
+        let client_name = to_cstring(client_name)?;
+        let server_name = server_name.map(to_cstring).transpose()?;
+
         crate::logging::maybe_init_logging();
         let mut status_bits = 0;
-        let client = unsafe {
-            let client_name = ffi::CString::new(client_name).unwrap();
-            j::jack_client_open(client_name.as_ptr(), options.bits(), &mut status_bits)
+        let client = match server_name {
+            None => unsafe {
+                j::jack_client_open(client_name.as_ptr(), options.bits(), &mut status_bits)
+            },
+            Some(server_name) => unsafe {
+                j::jack_client_open_with_server_name(
+                    client_name.as_ptr(),
+                    options.bits(),
+                    &mut status_bits,
+                    server_name.as_ptr(),
+                )
+            },
         };
         let status = ClientStatus::from_bits(status_bits).unwrap_or_else(ClientStatus::empty);
         if client.is_null() {
             Err(Error::ClientError(status))
         } else {
-            Ok((Client(client, Arc::default(), None), status))
+            Ok((unsafe { Client::from_raw(client) }, status))
         }
     }
 
@@ -118,12 +268,10 @@ impl Client {
     /// as JACK will may rename a client if necessary (ie: name collision, name too long). The name
     /// will only the be different than the one passed to `Client::new` if the `ClientStatus` was
     /// `NAME_NOT_UNIQUE`.
+    ///
+    /// Bytes that are not valid UTF-8 are replaced with `U+FFFD REPLACEMENT CHARACTER`.
     pub fn name(&self) -> &str {
-        unsafe {
-            let ptr = j::jack_get_client_name(self.raw());
-            let cstr = ffi::CStr::from_ptr(ptr);
-            cstr.to_str().unwrap()
-        }
+        &self.0.name
     }
 
     /// The current maximum size that will every be passed to the process
@@ -172,7 +320,7 @@ impl Client {
         raw: *mut jack_sys::jack_client_t,
         name: &str,
     ) -> Option<jack_sys::jack_uuid_t> {
-        let name = ffi::CString::new(name).unwrap();
+        let name = ffi::CString::new(name).ok()?;
         let mut uuid: jack_sys::jack_uuid_t = Default::default();
         unsafe {
             let uuid_s = jack_sys::jack_get_uuid_for_client_name(raw, name.as_ptr());
@@ -193,10 +341,7 @@ impl Client {
         unsafe {
             let uuid_s = j::jack_client_get_uuid(self.raw());
             assert!(!uuid_s.is_null());
-            let uuid = ffi::CStr::from_ptr(uuid_s)
-                .to_str()
-                .expect("uuid is valid string")
-                .to_string();
+            let uuid = ffi::CStr::from_ptr(uuid_s).to_string_lossy().into_owned();
             j::jack_free(uuid_s as _);
             uuid
         }
@@ -204,16 +349,13 @@ impl Client {
 
     //helper to get client name from uuid string.
     unsafe fn name_by_uuid_raw(&self, uuid: *const ::libc::c_char) -> Option<String> {
-        let name_ptr = j::jack_get_client_name_by_uuid(self.raw(), uuid);
-        if name_ptr.is_null() {
-            None
-        } else {
-            Some(
-                ffi::CStr::from_ptr(name_ptr)
-                    .to_str()
-                    .expect("name convert to a valid str")
-                    .to_string(),
-            )
+        unsafe {
+            let name_ptr = j::jack_get_client_name_by_uuid(self.raw(), uuid);
+            if name_ptr.is_null() {
+                None
+            } else {
+                Some(ffi::CStr::from_ptr(name_ptr).to_string_lossy().into_owned())
+            }
         }
     }
 
@@ -228,7 +370,7 @@ impl Client {
 
     /// Get the name of a client by its `&str` uuid.
     pub fn name_by_uuid_str(&self, uuid: &str) -> Option<String> {
-        let uuid = ffi::CString::new(uuid).unwrap();
+        let uuid = ffi::CString::new(uuid).ok()?;
         unsafe { self.name_by_uuid_raw(uuid.as_ptr()) }
     }
 
@@ -250,8 +392,14 @@ impl Client {
         type_name_pattern: Option<&str>,
         flags: PortFlags,
     ) -> Vec<String> {
-        let port_name_pattern_cstr = ffi::CString::new(port_name_pattern.unwrap_or("")).unwrap();
-        let type_name_pattern_cstr = ffi::CString::new(type_name_pattern.unwrap_or("")).unwrap();
+        // A pattern containing a NUL byte can't be passed to JACK, and no port name or type
+        // contains one, so nothing matches.
+        let (Ok(port_name_pattern_cstr), Ok(type_name_pattern_cstr)) = (
+            ffi::CString::new(port_name_pattern.unwrap_or("")),
+            ffi::CString::new(type_name_pattern.unwrap_or("")),
+        ) else {
+            return Vec::new();
+        };
         let flags = libc::c_ulong::from(flags.bits());
         unsafe {
             let ports = j::jack_get_ports(
@@ -273,7 +421,7 @@ impl Client {
     /// Each port has a short name. The port's full name contains the name of the client
     /// concatenated with a colon (:) followed by its short name. `Port::name_size()` is the maximum
     /// length of the full name. Exceeding that will cause the port registration to fail and return
-    /// `Err(())`.
+    /// `Err(Error::PortRegistrationError)`.
     ///
     /// The `port_name` must be unique among all ports owned by this client. If the name is not
     /// unique, the registration will fail.
@@ -282,8 +430,12 @@ impl Client {
         port_name: &str,
         port_spec: PS,
     ) -> Result<Port<PS>, Error> {
-        let port_name_c = ffi::CString::new(port_name).unwrap();
-        let port_type_c = ffi::CString::new(port_spec.jack_port_type()).unwrap();
+        // A port needs a type. This rejects `Unowned`, which only describes existing ports.
+        if port_spec.jack_port_type().is_empty() {
+            return Err(Error::PortRegistrationError(port_name.to_string()));
+        }
+        let port_name_c = to_cstring(port_name)?;
+        let port_type_c = to_cstring(port_spec.jack_port_type())?;
         let port_flags = port_spec.jack_flags().bits();
         let buffer_size = port_spec.jack_buffer_size();
         let pp = unsafe {
@@ -298,28 +450,36 @@ impl Client {
         if pp.is_null() {
             Err(Error::PortRegistrationError(port_name.to_string()))
         } else {
-            Ok(unsafe { Port::from_raw(port_spec, self.raw(), pp, Arc::downgrade(&self.1)) })
+            self.0.mark_port_registered(pp);
+            Ok(unsafe { Port::from_raw(port_spec, pp, Arc::clone(&self.0)) })
         }
     }
 
     /// Get a `Port` by its port id.
+    ///
+    /// Returns `None` if the port is known to be removed or the client has shut down.
     pub fn port_by_id(&self, port_id: PortId) -> Option<Port<Unowned>> {
         let pp = unsafe { j::jack_port_by_id(self.raw(), port_id) };
         if pp.is_null() {
             None
         } else {
-            Some(unsafe { Port::from_raw(Unowned {}, self.raw(), pp, Arc::downgrade(&self.1)) })
+            let port = unsafe { Port::from_raw(Unowned {}, pp, Arc::clone(&self.0)) };
+            port.is_valid().then_some(port)
         }
     }
 
     /// Get a `Port` by its port name.
+    ///
+    /// Returns `None` if the port is known to be removed or the client has shut down.
     pub fn port_by_name(&self, port_name: &str) -> Option<Port<Unowned>> {
-        let port_name = ffi::CString::new(port_name).unwrap();
+        // No port name contains a NUL byte.
+        let port_name = ffi::CString::new(port_name).ok()?;
         let pp = unsafe { j::jack_port_by_name(self.raw(), port_name.as_ptr()) };
         if pp.is_null() {
             None
         } else {
-            Some(unsafe { Port::from_raw(Unowned {}, self.raw(), pp, Arc::downgrade(&self.1)) })
+            let port = unsafe { Port::from_raw(Unowned {}, pp, Arc::clone(&self.0)) };
+            port.is_valid().then_some(port)
         }
     }
 
@@ -342,9 +502,9 @@ impl Client {
         client_bin_name: &str,
         client_args: &str,
     ) -> Result<InternalClientID, Error> {
-        let ffi_client_name = ffi::CString::new(client_name).unwrap();
-        let ffi_client_bin = ffi::CString::new(client_bin_name).unwrap();
-        let ffi_client_args = ffi::CString::new(client_args).unwrap();
+        let ffi_client_name = to_cstring(client_name)?;
+        let ffi_client_bin = to_cstring(client_bin_name)?;
+        let ffi_client_args = to_cstring(client_args)?;
 
         let mut status_bits = 0;
         let options: j::Enum_JackOptions = j::JackLoadName | j::JackLoadInit;
@@ -423,7 +583,7 @@ impl Client {
 
     /// Returns `true` if the port `port` belongs to this client.
     pub fn is_mine<PS: PortSpec>(&self, port: &Port<PS>) -> bool {
-        matches!(unsafe { j::jack_port_is_mine(self.raw(), port.raw()) }, 1)
+        port.with_ptr(|p| unsafe { j::jack_port_is_mine(self.raw(), p) }) == Ok(1)
     }
 
     /// Toggle input monitoring for the port with name `port_name`.
@@ -436,7 +596,7 @@ impl Client {
         port_name: &str,
         enable_monitor: bool,
     ) -> Result<(), Error> {
-        let port_name_cstr = ffi::CString::new(port_name).unwrap();
+        let port_name_cstr = to_cstring(port_name)?;
         let res = unsafe {
             j::jack_port_request_monitor_by_name(
                 self.raw(),
@@ -488,15 +648,15 @@ impl Client {
     /// 3. The port flags of the `destination_port` must include `IS_INPUT`.
     /// 4. Both ports must be owned by active clients.
     ///
-    /// # Panics
-    /// Panics if it is not possible to convert `source_port` or `destination_port` to a `CString`.
+    /// Returns `Err(Error::InteriorNul)` if `source_port` or `destination_port` contains a NUL
+    /// byte.
     pub fn connect_ports_by_name(
         &self,
         source_port: &str,
         destination_port: &str,
     ) -> Result<(), Error> {
-        let source_cstr = ffi::CString::new(source_port).unwrap();
-        let destination_cstr = ffi::CString::new(destination_port).unwrap();
+        let source_cstr = to_cstring(source_port)?;
+        let destination_cstr = to_cstring(destination_port)?;
         let res =
             unsafe { j::jack_connect(self.raw(), source_cstr.as_ptr(), destination_cstr.as_ptr()) };
         match res {
@@ -508,7 +668,8 @@ impl Client {
             code => {
                 let code_or_message = if self
                     .port_by_name(source_port)
-                    .map(|p| p.flags().contains(PortFlags::IS_INPUT))
+                    .and_then(|p| p.flags().ok())
+                    .map(|f| f.contains(PortFlags::IS_INPUT))
                     .unwrap_or(false)
                 {
                     CodeOrMessage::Message(
@@ -516,7 +677,8 @@ impl Client {
                     )
                 } else if self
                     .port_by_name(destination_port)
-                    .map(|p| p.flags().contains(PortFlags::IS_OUTPUT))
+                    .and_then(|p| p.flags().ok())
+                    .map(|f| f.contains(PortFlags::IS_OUTPUT))
                     .unwrap_or(false)
                 {
                     CodeOrMessage::Message(
@@ -557,18 +719,30 @@ impl Client {
 
     /// Remove all connections to/from the port.
     pub fn disconnect<PS>(&self, port: &Port<PS>) -> Result<(), Error> {
-        let res = unsafe { j::jack_port_disconnect(self.raw(), port.raw()) };
+        let res = port.with_ptr(|p| unsafe { j::jack_port_disconnect(self.raw(), p) })?;
         match res {
             0 => Ok(()),
             _ => Err(Error::PortDisconnectionError),
         }
     }
 
+    /// Remove the port from the client, disconnecting any existing connections.
+    ///
+    /// `Err(Error::PortUnregistrationError)` is returned on failure, for example if the port does
+    /// not belong to this client.
     pub fn unregister_port<PS>(&self, port: Port<PS>) -> Result<(), Error> {
-        let res = unsafe { j::jack_port_unregister(self.raw(), port.raw()) };
+        let res = port.with_ptr(|p| unsafe {
+            // Invalidate other handles to the port, such as those from `Port::clone_unowned`,
+            // before JACK frees it. Only do so for our own ports: unregistering another
+            // client's port fails and leaves that port alive.
+            if j::jack_port_is_mine(self.raw(), p) == 1 {
+                self.0.invalidate_port(p);
+            }
+            j::jack_port_unregister(self.raw(), p)
+        })?;
         match res {
             0 => Ok(()),
-            _ => Err(Error::PortDisconnectionError),
+            _ => Err(Error::PortUnregistrationError),
         }
     }
 
@@ -587,8 +761,8 @@ impl Client {
         source_port: &str,
         destination_port: &str,
     ) -> Result<(), Error> {
-        let source_port = ffi::CString::new(source_port).unwrap();
-        let destination_port = ffi::CString::new(destination_port).unwrap();
+        let source_port = to_cstring(source_port)?;
+        let destination_port = to_cstring(destination_port)?;
         let res = unsafe {
             j::jack_disconnect(self.raw(), source_port.as_ptr(), destination_port.as_ptr())
         };
@@ -600,12 +774,18 @@ impl Client {
 
     /// The buffer size of a port type
     ///
+    /// Returns 0 if `port_type` contains a NUL byte, since no port type does.
+    ///
     /// # Safety
     ///
     /// * This function may only be called in a buffer size callback.
     pub unsafe fn type_buffer_size(&self, port_type: &str) -> usize {
-        let port_type = ffi::CString::new(port_type).unwrap();
-        j::jack_port_type_get_buffer_size(self.raw(), port_type.as_ptr())
+        unsafe {
+            let Ok(port_type) = ffi::CString::new(port_type) else {
+                return 0;
+            };
+            j::jack_port_type_get_buffer_size(self.raw(), port_type.as_ptr())
+        }
     }
 
     /// Expose the underlying ffi pointer.
@@ -613,7 +793,12 @@ impl Client {
     /// This is mostly for use within the jack crate itself.
     #[inline(always)]
     pub fn raw(&self) -> *mut j::jack_client_t {
-        self.0
+        self.0.as_ptr()
+    }
+
+    /// The shared handle that ports and transports keep alive.
+    pub(crate) fn handle(&self) -> &ClientHandle {
+        &self.0
     }
 
     /// Create a `Client` from an ffi pointer.
@@ -623,17 +808,30 @@ impl Client {
     /// # Safety
     /// It is unsafe to create a `Client` from a raw pointer.
     pub unsafe fn from_raw(p: *mut j::jack_client_t) -> Self {
-        Client(p, Arc::default(), None)
+        let name = unsafe {
+            let name_ptr = j::jack_get_client_name(p);
+            if name_ptr.is_null() {
+                Box::default()
+            } else {
+                ffi::CStr::from_ptr(name_ptr).to_string_lossy().into()
+            }
+        };
+        Client(Arc::new(ClientHandle {
+            client_ptr: p,
+            name,
+            property_change_handler: Mutex::new(None),
+            ports: Mutex::new(HashMap::new()),
+            shut_down: AtomicBool::new(false),
+        }))
     }
 
     /// Get a `Transport` object associated with this client.
     ///
     /// # Remarks
-    /// * The transport methods will only work during this client's lifetime.
+    /// * The transport keeps the JACK client open even after this `Client` is dropped.
     pub fn transport(&self) -> Transport {
         Transport {
-            client_ptr: self.0,
-            client_life: Arc::downgrade(&self.1),
+            client: Arc::clone(&self.0),
         }
     }
 
@@ -648,10 +846,11 @@ impl Client {
         &mut self,
         handler: H,
     ) -> Result<(), Error> {
-        assert!(self.2.is_none());
+        let mut property_change_handler = self.0.property_change_handler.lock().unwrap();
+        assert!(property_change_handler.is_none());
         let handler = Box::into_raw(Box::new(handler));
         unsafe {
-            self.2 = Some(Box::from_raw(handler));
+            *property_change_handler = Some(Box::from_raw(handler));
             let res = j::jack_set_property_change_callback(
                 self.raw(),
                 Some(crate::properties::property_changed::<H>),
@@ -666,14 +865,15 @@ impl Client {
 }
 
 /// Close the client.
-impl Drop for Client {
+impl Drop for ClientHandle {
     fn drop(&mut self) {
         let _m = CREATE_OR_DESTROY_CLIENT_MUTEX.lock().ok();
-        // Rep invariant.
-        debug_assert!(!self.raw().is_null());
+        let ptr = std::mem::take(&mut self.client_ptr);
+        if ptr.is_null() {
+            return;
+        }
         // Best effort close client.
-        let _res = unsafe { j::jack_client_close(self.raw()) };
-        self.0 = ptr::null_mut();
+        let _res = unsafe { j::jack_client_close(ptr) };
     }
 }
 
@@ -785,4 +985,93 @@ pub struct CycleTimes {
     pub current_usecs: Time,
     pub next_usecs: Time,
     pub period_usecs: libc::c_float,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test_log::test]
+    fn removed_port_state_survives_handle_drops_and_pruning() {
+        let (client, _) = Client::new("", Default::default()).unwrap();
+        let handle = client.handle();
+        // Registry keys are opaque here; these pointers are never passed to JACK.
+        let key = ptr::dangling_mut::<j::jack_port_t>();
+        let state = handle.get_or_create_port_state(key);
+        handle.invalidate_port(key);
+        assert!(!state.is_valid());
+        assert!(!handle.get_or_create_port_state(key).is_valid());
+        drop(state);
+
+        // Inserting another state prunes expired live entries, but must retain removals.
+        let other_key = ptr::null_mut();
+        drop(handle.get_or_create_port_state(other_key));
+        assert!(!handle.get_or_create_port_state(key).is_valid());
+
+        // Removal must also be remembered when there was no live state to invalidate.
+        handle.invalidate_port(other_key);
+        assert!(!handle.get_or_create_port_state(other_key).is_valid());
+
+        let mut untracked = 0u8;
+        let untracked_key = ptr::from_mut(&mut untracked).cast();
+        handle.invalidate_port(untracked_key);
+        assert!(!handle.get_or_create_port_state(untracked_key).is_valid());
+    }
+
+    #[test_log::test]
+    fn registration_at_the_same_pointer_preserves_old_invalidation() {
+        let (client, _) = Client::new("", Default::default()).unwrap();
+        let handle = client.handle();
+        let key = ptr::dangling_mut::<j::jack_port_t>();
+        let old = handle.get_or_create_port_state(key);
+        handle.invalidate_port(key);
+        handle.mark_port_registered(key);
+        let fresh = handle.get_or_create_port_state(key);
+        assert!(fresh.is_valid());
+        assert!(!old.is_valid());
+        assert!(!Arc::ptr_eq(&old, &fresh));
+
+        // The explicit registration and its notification can both reach this operation.
+        handle.mark_port_registered(key);
+        assert!(Arc::ptr_eq(&fresh, &handle.get_or_create_port_state(key)));
+    }
+
+    struct Handler(Arc<AtomicBool>);
+
+    impl PropertyChangeHandler for Handler {
+        fn property_changed(&mut self, _: &crate::PropertyChange) {}
+    }
+
+    impl Drop for Handler {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test_log::test]
+    fn property_handler_lives_until_client_handle_closes() {
+        let (mut client, _) = Client::new("", Default::default()).unwrap();
+        // Registration must also work after other owners have been created.
+        let transport = client.transport();
+        let dropped = Arc::new(AtomicBool::new(false));
+        client
+            .register_property_change_handler(Handler(dropped.clone()))
+            .unwrap();
+        let port = client
+            .register_port("retained", crate::AudioIn::default())
+            .unwrap();
+
+        drop(client);
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(transport.query_state().is_ok());
+
+        drop(transport);
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(port.name().is_ok());
+
+        drop(port);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }

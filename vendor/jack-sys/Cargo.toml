@@ -10,31 +10,36 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2018"
+edition = "2024"
+rust-version = "1.88"
 name = "jack-sys"
-version = "0.5.1"
+version = "0.7.0"
 authors = ["Patrick Reisert"]
+build = "build.rs"
 links = "jack"
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "Low-level binding to the JACK audio API."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/RustAudio/rust-jack/tree/main/jack-sys"
 
-[dependencies.lazy_static]
-version = "1.4"
+[features]
+default = ["dynamic_loading"]
+dynamic_loading = []
+
+[lib]
+name = "jack_sys"
+path = "src/lib.rs"
 
 [dependencies.libc]
 version = "0.2"
 
 [dependencies.libloading]
-version = "0.7"
+version = "0.9"
 
 [dependencies.log]
 version = "0.4"
-
-[build-dependencies.bitflags]
-version = "1"
-
-[features]
-default = ["dynamic_loading"]
-dynamic_loading = []

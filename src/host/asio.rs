@@ -14,7 +14,7 @@ use crate::{
     DeviceId, Error, ErrorKind, FrameCount, SampleFormat, StreamConfig, StreamInstant,
     SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
     host::ErrorCallbackArc,
-    iter::{SupportedInputConfigs, SupportedLoopbackConfigs, SupportedOutputConfigs},
+    iter::{SupportedDuplexConfigs, SupportedSimplexConfigs},
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 
@@ -233,9 +233,8 @@ fn require_f32(sample_format: SampleFormat) -> Result<(), Error> {
 }
 
 impl DeviceTrait for Device {
-    type SupportedInputConfigs = SupportedInputConfigs;
-    type SupportedOutputConfigs = SupportedOutputConfigs;
-    type SupportedLoopbackConfigs = SupportedLoopbackConfigs;
+    type SupportedSimplexConfigs = SupportedSimplexConfigs;
+    type SupportedDuplexConfigs = SupportedDuplexConfigs;
     type Stream = Stream;
 
     fn description(&self) -> Result<DeviceDescription, Error> {
@@ -271,12 +270,12 @@ impl DeviceTrait for Device {
             .is_ok_and(|info| info.outputs > 0 && !info.sample_rates.is_empty())
     }
 
-    fn supported_input_configs(&self) -> Result<Self::SupportedInputConfigs, Error> {
+    fn supported_input_configs(&self) -> Result<Self::SupportedSimplexConfigs, Error> {
         let info = self.info()?;
         Ok(self.configs(&info, info.inputs).into_iter())
     }
 
-    fn supported_output_configs(&self) -> Result<Self::SupportedOutputConfigs, Error> {
+    fn supported_output_configs(&self) -> Result<Self::SupportedSimplexConfigs, Error> {
         let info = self.info()?;
         Ok(self.configs(&info, info.outputs).into_iter())
     }

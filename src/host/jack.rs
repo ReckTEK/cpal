@@ -11,10 +11,7 @@ mod stream;
     unused_imports,
     reason = "re-exported for public API via platform module"
 )]
-pub use self::{
-    device::{Device, SupportedInputConfigs, SupportedOutputConfigs},
-    stream::Stream,
-};
+pub use self::{device::Device, stream::Stream};
 
 const JACK_SAMPLE_FORMAT: SampleFormat = SampleFormat::F32;
 
@@ -49,9 +46,9 @@ impl Host {
             start_server_automatically: false,
             devices_created: vec![],
         };
-        // The first call into JACK is what first loads libjack, which may be PipeWire's and start
-        // PipeWire as it loads. It must not cross a `pw_init` on another thread. Done here on its
-        // own, so a slow server below holds up nobody.
+        // Loading libjack, which may be PipeWire's, can start PipeWire. That must not cross a
+        // `pw_init` on another thread. Done here on its own, with no client opened, so a slow
+        // server below holds up nobody. A missing library is told by the first client.
         #[cfg(all(
             any(
                 target_os = "linux",
@@ -62,8 +59,7 @@ impl Host {
             feature = "pipewire",
         ))]
         crate::host::pipewire::with_init_lock(|| {
-            #[expect(deprecated, reason = "wanted here only because it needs no client")]
-            let _ = std::panic::catch_unwind(jack::get_time);
+            let _ = jack::jack_sys::load_functions();
         });
         // Devices don't exist for JACK, they have to be created
         host.initialize_default_devices();

@@ -1,7 +1,8 @@
-use crate::ClientStatus;
+use crate::{ClientOptions, ClientStatus};
 
 /// An error that can occur in JACK.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     LibraryError(String),
     CallbackDeregistrationError,
@@ -9,6 +10,8 @@ pub enum Error {
     ClientActivationError,
     ClientDeactivationError,
     ClientError(ClientStatus),
+    /// The given `ClientOptions` are not valid for the function they were passed to.
+    InvalidClientOptions(ClientOptions),
     FreewheelError,
     InvalidDeactivation,
     NotEnoughSpace,
@@ -19,16 +22,21 @@ pub enum Error {
         destination: String,
         code_or_message: CodeOrMessage,
     },
+    /// The port is no longer valid, for example because it was unregistered.
+    InvalidPort,
     PortDisconnectionError,
     PortMonitorError,
     PortNamingError,
     PortRegistrationError(String),
+    PortUnregistrationError,
     SetBufferSizeError,
     TimeError,
     WeakFunctionNotFound(&'static str),
     ClientIsNoLongerAlive,
     ClientPanicked,
     RingbufferCreateFailed,
+    /// A string argument contained an interior NUL byte, so it cannot be passed to JACK.
+    InteriorNul(String),
     UnknownError {
         error_code: libc::c_int,
     },
@@ -43,6 +51,9 @@ impl std::fmt::Display for Error {
             Error::ClientActivationError => write!(f, "client activation error"),
             Error::ClientDeactivationError => write!(f, "client deactivation error"),
             Error::ClientError(status) => write!(f, "client error, status is {status:?}"),
+            Error::InvalidClientOptions(options) => {
+                write!(f, "invalid client options {options:?}")
+            }
             Error::FreewheelError => write!(f, "freewheel error"),
             Error::InvalidDeactivation => write!(f, "invalid deactivation"),
             Error::NotEnoughSpace => write!(f, "not enough space"),
@@ -64,10 +75,12 @@ impl std::fmt::Display for Error {
                 f,
                 "error (code={code}) connecting port {source} to port {destination}, perhaps the source or destination port is not part of an active client"
             ),
+            Error::InvalidPort => write!(f, "port is no longer valid"),
             Error::PortDisconnectionError => write!(f, "port disconnection error"),
             Error::PortMonitorError => write!(f, "port monitoring error"),
             Error::PortNamingError => write!(f, "port naming error"),
             Error::PortRegistrationError(p) => write!(f, "failed to register port {p}"),
+            Error::PortUnregistrationError => write!(f, "failed to unregister port"),
             Error::SetBufferSizeError => write!(
                 f,
                 "set buffer size error, setting buffer size is likely not supported"
@@ -77,6 +90,7 @@ impl std::fmt::Display for Error {
             Error::ClientIsNoLongerAlive => write!(f, "client is no longer alive"),
             Error::ClientPanicked => write!(f, "client notifcation or processor panicked"),
             Error::RingbufferCreateFailed => write!(f, "ringbuffer creation failed"),
+            Error::InteriorNul(s) => write!(f, "string {s:?} contains an interior NUL byte"),
             Error::UnknownError { error_code } => write!(f, "unkown error with code {error_code}"),
         }
     }
